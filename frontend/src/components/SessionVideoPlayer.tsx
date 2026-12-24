@@ -1,48 +1,65 @@
 import React, { useState, useEffect, useRef } from "react";
-import { X, Loader2, AlertCircle, Download } from "lucide-react";
-import { api } from "../utils/api";
+import { X, Loader2, AlertCircle, Download, Play, Pause, Square } from "lucide-react";
+import { api, BACKEND_ROOT } from "../utils/api";
 import SafeVideo from "./common/SafeVideo";
+import { pauseOtherMediaElements, stopElementPlayback } from "../utils/mediaController";
 
 interface SessionVideoPlayerProps {
   sessionId: string;
   onClose: () => void;
 }
 
+interface FetchState {
+  sessionId: string;
+  videoUrl: string | null;
+  error: string | null;
+}
+
 export default function SessionVideoPlayer({ sessionId, onClose }: SessionVideoPlayerProps) {
-  const [videoUrl, setVideoUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
+  const [fetchState, setFetchState] = useState<FetchState | null>(null);
+  const [playbackError, setPlaybackError] = useState<{ sessionId: string; message: string } | null>(null);
+  const [playingSessionId, setPlayingSessionId] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+
+  const isCurrentLoaded = fetchState?.sessionId === sessionId;
+  const loading = !isCurrentLoaded;
+  const videoUrl = isCurrentLoaded ? fetchState.videoUrl : null;
+  const error =
+    (playbackError?.sessionId === sessionId ? playbackError.message : null) ??
+    (isCurrentLoaded ? fetchState.error : null);
+  const isPlaying = playingSessionId === sessionId;
 
   useEffect(() => {
     let active = true;
+    const videoEl = videoRef.current;
+    stopElementPlayback(videoEl);
 
     async function fetchVideo() {
       try {
-        setLoading(true);
-        setError(null);
         const data = await api.getSessionVideo(sessionId);
-        
+
         if (!active) return;
-        
+
         if (data && data.video_url) {
-          const backendRoot = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-          // If video_url is absolute, use it. Otherwise, prepend backend host.
           const fullUrl = data.video_url.startsWith("http")
             ? data.video_url
-            : `${backendRoot}${data.video_url}`;
-          setVideoUrl(fullUrl);
+            : `${BACKEND_ROOT}${data.video_url}`;
+          setFetchState({ sessionId, videoUrl: fullUrl, error: null });
         } else {
-          setError("This presentation recording is unavailable.");
+          setFetchState({
+            sessionId,
+            videoUrl: null,
+            error: "This presentation recording is unavailable.",
+          });
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!active) return;
         console.error("Failed to load session recording:", err);
-        setError("This presentation recording is unavailable.");
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
+        setFetchState({
+          sessionId,
+          videoUrl: null,
+          error: "This presentation recording is unavailable.",
+        });
       }
     }
 
@@ -50,8 +67,35 @@ export default function SessionVideoPlayer({ sessionId, onClose }: SessionVideoP
 
     return () => {
       active = false;
+      stopElementPlayback(videoEl, { clearSource: true });
     };
   }, [sessionId]);
+
+  const handleClose = () => {
+    stopElementPlayback(videoRef.current, { clearSource: true });
+    setPlayingSessionId(null);
+    onClose();
+  };
+
+  const handlePlay = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    pauseOtherMediaElements(el);
+    el.play().catch((err: unknown) => {
+      console.warn("Playback start prevented:", err);
+    });
+  };
+
+  const handlePause = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.pause();
+  };
+
+  const handleStop = () => {
+    stopElementPlayback(videoRef.current);
+    setPlayingSessionId(null);
+  };
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm p-4 animate-fadeIn">
@@ -63,8 +107,9 @@ export default function SessionVideoPlayer({ sessionId, onClose }: SessionVideoP
             <p className="text-[10px] text-slate-500 font-semibold mt-0.5">ID: {sessionId.substring(0, 8)}</p>
           </div>
           <button
-            onClick={onClose}
+            onClick={handleClose}
             className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800/80 transition-colors cursor-pointer"
+            aria-label="Close recording player"
           >
             <X className="w-4 h-4" />
           </button>
@@ -88,14 +133,20 @@ export default function SessionVideoPlayer({ sessionId, onClose }: SessionVideoP
 
           {videoUrl && (
             <SafeVideo
+              key={sessionId}
               ref={videoRef}
               src={videoUrl}
               controls
-              autoPlay
               playsInline
+              preload="metadata"
               className="w-full h-full object-contain z-10"
               videoError={error ?? undefined}
-              onError={() => setError("This presentation recording is unavailable.")}
+              onPlay={() => setPlayingSessionId(sessionId)}
+              onPause={() => setPlayingSessionId((prev) => (prev === sessionId ? null : prev))}
+              onEnded={() => setPlayingSessionId((prev) => (prev === sessionId ? null : prev))}
+              onError={() =>
+                setPlaybackError({ sessionId, message: "This presentation recording is unavailable." })
+              }
               _debugName="SessionVideoPlayer"
             />
           )}
@@ -104,9 +155,35 @@ export default function SessionVideoPlayer({ sessionId, onClose }: SessionVideoP
         {/* Footer */}
         {videoUrl && !error && !loading && (
           <div className="px-5 py-4 border-t border-slate-800 bg-slate-950 flex flex-col sm:flex-row gap-3 items-center justify-between">
-            <span className="text-[10px] text-slate-500 font-semibold text-center sm:text-left">
-              Use the player controls to play, pause, seek, modify playback rate, or toggle fullscreen.
-            </span>
+            <div className="flex items-center gap-2">
+              {!isPlaying ? (
+                <button
+                  type="button"
+                  onClick={handlePlay}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5" /> Play
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handlePause}
+                  className="bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Pause className="w-3.5 h-3.5" /> Pause
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleStop}
+                className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Square className="w-3.5 h-3.5" /> Stop
+              </button>
+              <span className="text-[10px] text-slate-500 font-semibold hidden md:inline ml-2">
+                Click Play to listen to this session recording.
+              </span>
+            </div>
             <a
               href={videoUrl}
               download={`recording_${sessionId}.webm`}

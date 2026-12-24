@@ -159,6 +159,7 @@ class SessionOut(BaseModel):
     status: Optional[str] = "pending"
     progress: Optional[int] = 0
     message: Optional[str] = ""
+    last_error: Optional[str] = ""
     instant_start: Optional[bool] = False
     preparation_mode: Optional[bool] = False
     skip_preparation: Optional[bool] = False
@@ -339,6 +340,7 @@ class DocumentSessionOut(BaseModel):
     status: Optional[str] = "pending"
     progress: Optional[int] = 0
     message: Optional[str] = ""
+    last_error: Optional[str] = ""
     instant_start: Optional[bool] = False
     preparation_mode: Optional[bool] = False
     skip_preparation: Optional[bool] = False

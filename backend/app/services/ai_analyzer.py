@@ -4,7 +4,7 @@ import re
 from typing import Dict, Any, List
 from app.config import settings
 from app.services.audio_processor import (
-    process_audio, AudioExtractionError, TranscriptGenerationError
+    process_audio, AudioExtractionError, TranscriptGenerationError, GroqAPIError
 )
 from app.services.vision_processor import process_video, get_fallback_metrics
 from app.services.scoring_engine import calculate_evidence_scores
@@ -316,7 +316,7 @@ def analyze_video_speech(video_path: str, topic: str, category: str, db = None, 
     try:
         speech_results = process_audio(video_path, db=db, job_id=job_id, job_model=job_model)
         logger.info("TRANSCRIPTION: SUCCESS")
-    except (AudioExtractionError, TranscriptGenerationError) as e:
+    except (AudioExtractionError, TranscriptGenerationError, GroqAPIError) as e:
         logger.error(f"[AI Analysis] Audio/transcript extraction failed: {e}")
         if video_path == "dummy_path":
             diagnostics = {
@@ -327,10 +327,8 @@ def analyze_video_speech(video_path: str, topic: str, category: str, db = None, 
                 "face_detection_rate": 0.0
             }
             return get_no_speech_response("No speech detected. Analysis unavailable.", diagnostics)
-        logger.warning("TRANSCRIPTION: FAILED — using vision-only fallback pipeline")
+        raise
     except Exception as e:
-        # STT is unavailable (quota, network, or unexpected error) — generate a local
-        # evidence-based report from computer vision alone. The user ALWAYS gets a report.
         logger.error(f"[AI Analysis] Speech processing failed unexpectedly: {type(e).__name__}: {e}")
         if video_path == "dummy_path":
             diagnostics = {
@@ -341,7 +339,7 @@ def analyze_video_speech(video_path: str, topic: str, category: str, db = None, 
                 "face_detection_rate": 0.0
             }
             return get_no_speech_response("No speech detected. Analysis unavailable.", diagnostics)
-        logger.warning("TRANSCRIPTION: FAILED — using vision-only fallback pipeline")
+        raise
 
     if speech_results is None:
         # Build a minimal speech_results so the rest of the pipeline can still run
@@ -698,6 +696,8 @@ def analyze_video_speech(video_path: str, topic: str, category: str, db = None, 
         
         # Acoustic and visual data stores for DB mapping
         "filler_words": speech_results.get("filler_words", {}),
+        "pauses_detected": speech_results.get("pauses_detected", []),
+        "word_timings": speech_results.get("word_timings", []),
         "emotion_distribution": vision_results.get("expressions", {}),
         "mistakes": report_text.get("areas_for_improvement", []),
         "strengths": report_text.get("detailed_strengths", []),

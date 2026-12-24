@@ -12,6 +12,7 @@ from app.auth import get_current_user
 from app.config import settings
 from app.services.openai_service import OpenAIService
 from app.services.ai_analyzer import analyze_video_speech
+from app.services.audio_processor import validate_media_upload, format_user_error
 
 logger = logging.getLogger("jam_analyzer")
 
@@ -247,33 +248,30 @@ async def upload_interview_video(
                 detail=f"Interview session '{session_id}' not found."
             )
 
+        content = await file.read()
+        file_ext = validate_media_upload(file.filename or "recording.webm", content)
+
         # Organize recordings by user and generate unique filenames
         recordings_dir = os.path.join(settings.UPLOAD_DIR, "recordings", f"user_{current_user.id}")
         os.makedirs(recordings_dir, exist_ok=True)
-        file_ext = os.path.splitext(file.filename or "recording.webm")[1] or ".webm"
         video_filename = f"session_{session_id}{file_ext}"
         video_path = os.path.join(recordings_dir, video_filename)
 
-        logger.info(f"[Interview Upload] Video upload received. Saving video to: {video_path}")
+        logger.info(f"[Interview Upload] Saving recording ({len(content):,} bytes) to: {video_path}")
         try:
             with open(video_path, "wb") as buffer:
-                content = await file.read()
                 buffer.write(content)
-            # Update Step 1 with actual size
-            logger.info(f"[STEP 1] Completed\n- size: {len(content)} bytes")
-            # [STEP 2] Audio saved successfully
-            logger.info(f"[STEP 2]\nAudio saved successfully\n- file path: {video_path}")
-            logger.info(f"[Interview Upload] Saved {len(content):,} bytes.")
         except Exception as e:
             logger.error(f"[Interview Upload] Failed to save video: {e}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to save uploaded video."
+                detail="Failed to save uploaded recording."
             )
 
         session.video_url = f"/uploads/recordings/user_{current_user.id}/{video_filename}"
         session.analysis_status = "processing"
-        
+        session.last_error = ""
+
         # Save recording details
         recording = db.query(SessionRecording).filter(SessionRecording.session_id == session_id).first()
         if not recording:
@@ -291,162 +289,24 @@ async def upload_interview_video(
         db.commit()
         db.refresh(session)
 
-        # Snapshot parameters for background thread
-        topic = session.topic
-        category = session.category
-        user_id = current_user.id
-
-        import threading
-
-        def run_interview_analysis_background():
-            from app.database import SessionLocal
-            from app.models import Transcript, Session, VoiceMetrics, FaceMetrics, CommunicationDNA, Report
-            bg_db = SessionLocal()
-            try:
-                bg_session = bg_db.query(Session).filter(Session.id == session_id).first()
-                if not bg_session:
-                    return
-
-                pipeline_start = time.time()
-                logger.info(f"[BG Interview] Starting analysis pipeline for session {session_id}")
-
-                # Stage 1: Full centralized A/V analysis pipeline
-                t1 = time.time()
-                report_data = analyze_video_speech(video_path, topic, category, db=bg_db, job_id=session_id, job_model=Session)
-                logger.info(f"[BG Interview] Stage 1 completed in {time.time() - t1:.2f}s")
-
-                if report_data.get("status") == "NO_SPEECH_DETECTED":
-                    bg_session.analysis_status = "failed"
-                    bg_db.commit()
-                    logger.warning(f"[BG Interview] No speech detected for session {session_id}. Marked as failed.")
-                    return
-
-                # Stage 2: Persist transcript, voice, face metrics, DNA and report
-                t2 = time.time()
-                logger.info("[BG Interview] Stage 2: Saving records to database...")
-
-                transcript_record = Transcript(
-                    session_id=session_id,
-                    raw_transcript=report_data["original_transcript"],
-                    corrected_transcript=report_data["corrected_transcript"],
-                    confidence_score=report_data["transcript_confidence"],
-                    wpm=report_data["words_per_minute"],
-                    pauses_detected=[],
-                    word_timings=[]
-                )
-                bg_db.add(transcript_record)
-                logger.info("Transcript Saved")
-
-                v_metrics_record = VoiceMetrics(
-                    session_id=session_id,
-                    pitch_variation=0.0,
-                    energy_variation=0.0,
-                    rhythm_score=float(report_data["words_per_minute"]),
-                    stability_score=float(report_data["transcript_confidence"]),
-                    pause_frequency=0.0,
-                    vocal_verdict="Dynamic" if report_data["overall_score"] >= 75 else "Stable",
-                    raw_metrics={}
-                )
-                bg_db.add(v_metrics_record)
-
-                f_metrics_record = FaceMetrics(
-                    session_id=session_id,
-                    eye_contact_percentage=float(report_data["eye_contact_score"]),
-                    gaze_direction_distribution={},
-                    head_movement_variance=0.0,
-                    head_tilt_average=0.0,
-                    smile_frequency=float(report_data["emotion_stability_score"]),
-                    attention_score=float(report_data["eye_contact_score"]),
-                    engagement_score=float(report_data["engagement_score"]),
-                    posture_stability=float(report_data["posture_score"]),
-                    attention_heatmap=[]
-                )
-                bg_db.add(f_metrics_record)
-                bg_db.flush()
-
-                dna_record = CommunicationDNA(
-                    user_id=user_id,
-                    session_id=session_id,
-                    confidence=int(report_data["confidence_score"]),
-                    fluency=int(report_data["fluency_score"]),
-                    vocabulary=int(report_data["vocabulary_score"]),
-                    storytelling=int(report_data["vocabulary_score"]),
-                    leadership=int(report_data["communication_score"]),
-                    persuasion=int(report_data["content_quality_score"]),
-                    emotional_intelligence=int(report_data["emotion_stability_score"]),
-                    clarity=int(report_data["clarity_score"] * 10),
-                    energy_level=80,
-                    speaking_speed=int(report_data["speaking_pace_score"]),
-                    eye_contact=int(report_data["eye_contact_score"]),
-                    posture=int(report_data["posture_score"]),
-                    engagement=int(report_data["engagement_score"]),
-                    filler_words=int(report_data["overall_score"]),
-                    profile_summary=report_data["final_verdict"],
-                    filler_word_frequency=report_data["filler_words"]
-                )
-                bg_db.add(dna_record)
-
-                report = Report(
-                    session_id=session_id,
-                    summary=report_data["report_data"]
-                )
-                bg_db.add(report)
-
-                bg_session.final_score = int(report_data.get("overall_score", 0))
-                bg_session.analysis_status = "completed"
-                bg_db.commit()
-                # [STEP 8] Database save
-                logger.info("[STEP 8]\nDatabase save\n- success/failure: success")
-                logger.info(f"[BG Interview] Database successfully committed. Stage 2 completed in {time.time() - t2:.2f}s")
-                logger.info(f"[BG Interview] Full pipeline done in {time.time() - pipeline_start:.2f}s for session {session_id}")
-
-            except Exception as exc:
-                logger.error(f"[BG Interview] Analysis pipeline failed for session {session_id}: {exc}", exc_info=True)
-                import traceback
-                print("FULL TRACEBACK:")
-                traceback.print_exc()
-                
-                # [STEP 8] Database save
-                logger.info("[STEP 8]\nDatabase save\n- success/failure: failure")
-                
-                error_msg = f"Error Type: {type(exc).__name__}\nError Message: {str(exc)}\nTraceback:\n{traceback.format_exc()}"
-                _SESSION_ERRORS[session_id] = error_msg
-                
-                try:
-                    bg_session = bg_db.query(Session).filter(Session.id == session_id).first()
-                    if bg_session:
-                        bg_session.analysis_status = "failed"
-                        bg_db.commit()
-                except Exception:
-                    pass
-            finally:
-                bg_db.close()
-
-        # Spawn background analysis thread
-        thread = threading.Thread(target=run_interview_analysis_background, daemon=True)
-        thread.start()
-        logger.info(f"[Interview Upload] Analysis background job started for session {session_id}. Returning session immediately.")
-
-        db.refresh(session)
-        logger.info("Response Returned")
-        
-        # [STEP 9] Final API response
-        logger.info(f"[STEP 9]\nFinal API response\n- status: {session.analysis_status}\n- session ID: {session.id}")
+        from app.routers.jam import spawn_av_analysis_job, SESSION_ERRORS
+        SESSION_ERRORS.pop(session.id, None)
+        spawn_av_analysis_job(
+            session_id=session.id,
+            video_path=video_path,
+            topic=session.topic,
+            category=session.category,
+            user_id=current_user.id,
+        )
+        logger.info(f"[Interview Upload] Analysis background job started for session {session.id}.")
         return session
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"Error in upload_interview_video: {e}")
-        import traceback
-        print("FULL TRACEBACK:")
-        traceback.print_exc()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={
-                "error_type": type(e).__name__,
-                "error_message": str(e),
-                "traceback": traceback.format_exc()
-            }
+            detail=format_user_error(e)
         )
 
 
@@ -674,6 +534,7 @@ def stream_interview_video(
         "Accept-Ranges": "bytes",
         "Content-Length": str(chunk_size),
         "Content-Type": mime_type,
+        "Cache-Control": "private, no-store",
     }
     
     return StreamingResponse(

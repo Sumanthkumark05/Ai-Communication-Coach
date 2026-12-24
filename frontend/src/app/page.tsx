@@ -7,9 +7,9 @@ import {
   Mic, Video, Award, History, LogOut, Loader2, Sparkles, 
   AlertTriangle, ArrowRight, CheckCircle, RefreshCw, Calendar, 
   Volume2, Shield, User, Trophy, BarChart3, Clock, TrendingUp, 
-  Play, Square, VideoOff, Camera, UserCheck, Flame, ChevronRight,
+  Play, Square, VideoOff, Camera, UserCheck, Flame, ChevronRight, Pause,
   TrendingDown, Check, Info, FileDown, Download, BookOpen, ShieldAlert, Activity, FileText,
-  Search, ArrowLeft, Filter
+  Search, ArrowLeft, Filter, Upload
 } from "lucide-react";
 import {
   Chart as ChartJS,
@@ -27,11 +27,35 @@ import {
 } from "chart.js";
 import { Radar, Line, Bar, Doughnut } from "react-chartjs-2";
 
-import { api } from "../utils/api";
+import { api, BACKEND_ROOT, getToken, getWebSocketUrl } from "../utils/api";
+import {
+  pauseOtherMediaElements,
+  stopAllMediaPlayback,
+  stopElementPlayback,
+} from "../utils/mediaController";
 import Sidebar from "../components/Sidebar";
 import SessionVideoPlayer from "../components/SessionVideoPlayer";
 import BackButton from "../components/BackButton";
 import SafeVideo from "../components/common/SafeVideo";
+
+const SUPPORTED_MEDIA_ACCEPT = ".webm,.wav,.mp3,.m4a,.ogg,.oga,.opus,.mp4,.mov,.mkv,.flac,.aac";
+const SUPPORTED_MEDIA_EXTS = new Set([".webm", ".wav", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".mp4", ".mov", ".mkv", ".flac", ".aac"]);
+const MAX_MEDIA_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+function validateClientMediaFile(file: File): string | null {
+  if (!file || file.size === 0) {
+    return "Selected file is empty (0 bytes). Please choose a valid audio or video file.";
+  }
+  const dotIdx = file.name.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : "";
+  if (!ext || !SUPPORTED_MEDIA_EXTS.has(ext)) {
+    return `Unsupported file format '${ext || "unknown"}'. Supported: webm, wav, mp3, m4a, ogg, mp4, flac, aac.`;
+  }
+  if (file.size > MAX_MEDIA_UPLOAD_BYTES) {
+    return "File exceeds maximum allowed size of 50 MB.";
+  }
+  return null;
+}
 
 ChartJS.register(
   RadialLinearScale,
@@ -139,13 +163,21 @@ export default function Home() {
 
   // Recording & Media States
   const webcamRef = useRef<Webcam>(null);
+  const webcamStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingRunIdRef = useRef<number>(0);
+  const currentScreenRef = useRef<Screen>("auth");
+  const prevScreenRef = useRef<Screen>("auth");
+  const handleNavigationRef = useRef<(screen: Screen, push?: boolean) => void>(() => {});
 
   const [cameraEnabled, setCameraEnabled] = useState(true);
   const [recordingTimer, setRecordingTimer] = useState(60);
   const [isRecording, setIsRecording] = useState(false);
   const [recordedChunks, setRecordedChunks] = useState<Blob[]>([]);
   const [streamError, setStreamError] = useState("");
+  const [jamError, setJamError] = useState<string | null>(null);
+  const [failedJamSessionId, setFailedJamSessionId] = useState<string | null>(null);
+  const [jamRetrying, setJamRetrying] = useState(false);
   const [webcamKey, setWebcamKey] = useState(0);
   const [isStreamReady, setIsStreamReady] = useState(false);
 
@@ -183,6 +215,8 @@ export default function Home() {
   const [videoQuality, setVideoQuality] = useState("720p");
   const debateStartTimeRef = useRef<number>(0);
   const [debateError, setDebateError] = useState<string | null>(null);
+  const [failedDebateSessionId, setFailedDebateSessionId] = useState<string | null>(null);
+  const [debateRetrying, setDebateRetrying] = useState(false);
 
   // Interview Simulator States
   const [interviewRole, setInterviewRole] = useState("Software Engineer");
@@ -204,10 +238,18 @@ export default function Home() {
   const [interviewCameraEnabled, setInterviewCameraEnabled] = useState(true);
   const [interviewMicEnabled, setInterviewMicEnabled] = useState(true);
   const [interviewErrorMsg, setInterviewErrorMsg] = useState("");
+  const [failedInterviewSessionId, setFailedInterviewSessionId] = useState<string | null>(null);
+  const [interviewRetrying, setInterviewRetrying] = useState(false);
   const [isInterviewAnalyzing, setIsInterviewAnalyzing] = useState(false);
+  const [docError, setDocError] = useState<string | null>(null);
+  const [failedDocSessionId, setFailedDocSessionId] = useState<string | null>(null);
+  const [docRetrying, setDocRetrying] = useState(false);
+  const [vivaError, setVivaError] = useState<string | null>(null);
+  const [retryingResultSessionId, setRetryingResultSessionId] = useState<string | null>(null);
   const interviewWebcamRef = useRef<Webcam>(null);
   const interviewVideoRef = useRef<HTMLVideoElement>(null);
   const [interviewStream, setInterviewStream] = useState<MediaStream | null>(null);
+  const interviewStreamRef = useRef<MediaStream | null>(null);
   const interviewMediaRecorderRef = useRef<MediaRecorder | null>(null);
   const interviewCanvasRef = useRef<HTMLCanvasElement>(null);
   const interviewAudioContextRef = useRef<AudioContext | null>(null);
@@ -240,24 +282,37 @@ export default function Home() {
   const [activeDocSession, setActiveDocSession] = useState<any>(null);
   const [docSessionLoading, setDocSessionLoading] = useState(false);
   const [docSessionVideoUrl, setDocSessionVideoUrl] = useState<string | null>(null);
+  const docVideoPlayerRef = useRef<HTMLVideoElement>(null);
+  const [docVideoPlaying, setDocVideoPlaying] = useState(false);
 
   useEffect(() => {
-    if (activeDocSession?.id) {
+    let active = true;
+    setDocVideoPlaying(false);
+    stopElementPlayback(docVideoPlayerRef.current);
+
+    if (currentScreen === "doc_results" && activeDocSession?.id) {
       api.getSessionVideo(activeDocSession.id)
         .then((data) => {
+          if (!active) return;
           if (data && data.video_url) {
-            const backendRoot = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-            const fullUrl = data.video_url.startsWith("http") ? data.video_url : `${backendRoot}${data.video_url}`;
+            const fullUrl = data.video_url.startsWith("http") ? data.video_url : `${BACKEND_ROOT}${data.video_url}`;
             setDocSessionVideoUrl(fullUrl);
           } else {
             setDocSessionVideoUrl(null);
           }
         })
-        .catch(() => setDocSessionVideoUrl(null));
+        .catch(() => {
+          if (active) setDocSessionVideoUrl(null);
+        });
     } else {
       setDocSessionVideoUrl(null);
     }
-  }, [activeDocSession]);
+
+    return () => {
+      active = false;
+      stopElementPlayback(docVideoPlayerRef.current);
+    };
+  }, [currentScreen, activeDocSession?.id]);
   
   // Document Viva state variables
   const [activeVivaSession, setActiveVivaSession] = useState<any>(null);
@@ -279,12 +334,17 @@ export default function Home() {
   // Hydration safe check
   useEffect(() => {
     setMounted(true);
-    const token = typeof window !== "undefined" ? localStorage.getItem("access_token") : null;
+    const rawToken = typeof window !== "undefined" ? localStorage.getItem("access_token") : null;
+    const token = getToken();
     if (token) {
       loadUserProfile();
     } else {
+      if (rawToken) {
+        setAuthError("Your session has expired. Please sign in again.");
+      }
       if (typeof window !== "undefined" && window.location.pathname !== "/") {
-        loadUserProfile();
+        setUser(null);
+        handleNavigation("auth", true);
       }
     }
   }, []);
@@ -312,10 +372,10 @@ export default function Home() {
   useEffect(() => {
     const handlePopState = (event: PopStateEvent) => {
       if (event.state && event.state.screen) {
-        handleNavigation(event.state.screen, false);
+        handleNavigationRef.current(event.state.screen, false);
       } else {
         if (user) {
-          handleNavigation("dashboard", false);
+          handleNavigationRef.current("dashboard", false);
         }
       }
     };
@@ -399,18 +459,172 @@ export default function Home() {
     return () => clearInterval(interval);
   }, [isVivaRecording, vivaRecordingTimer]);
 
-  // Clean media streams when screen switches
-  useEffect(() => {
-    if (currentScreen !== "jam" && currentScreen !== "debate" && currentScreen !== "doc_analyzer" && currentScreen !== "doc_viva") {
-      if (webcamRef.current && webcamRef.current.stream) {
-        webcamRef.current.stream.getTracks().forEach((track) => track.stop());
+  const stopWebcamCapture = () => {
+    if (wsRef.current) {
+      try {
+        if (wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send("stop");
+        }
+        wsRef.current.close();
+      } catch {
+        // Ignore WS close errors
       }
-      stopAudioVisualizer();
-      setIsStreamReady(false);
-      setIsCameraAvailable(false);
-      setIsMicAvailable(false);
+      wsRef.current = null;
+    }
+
+    if (mediaRecorderRef.current) {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        if (mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // Ignore recorder stop errors
+      }
+      mediaRecorderRef.current = null;
+    }
+
+    const streamsToStop = new Set<MediaStream>();
+    if (webcamRef.current?.stream) {
+      streamsToStop.add(webcamRef.current.stream);
+    }
+    if (webcamStreamRef.current) {
+      streamsToStop.add(webcamStreamRef.current);
+    }
+    streamsToStop.forEach((stream) => {
+      stream.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+    });
+    webcamStreamRef.current = null;
+
+    if (webcamRef.current?.video) {
+      try {
+        webcamRef.current.video.srcObject = null;
+      } catch {
+        // Ignore srcObject cleanup errors
+      }
+    }
+
+    stopAudioVisualizer();
+    setIsStreamReady(false);
+    setIsCameraAvailable(false);
+    setIsMicAvailable(false);
+    setLiveVolume(0);
+    setIsVADActive(false);
+  };
+
+  const stopInterviewCapture = () => {
+    if (interviewMediaRecorderRef.current) {
+      try {
+        interviewMediaRecorderRef.current.ondataavailable = null;
+        interviewMediaRecorderRef.current.onstop = null;
+        if (interviewMediaRecorderRef.current.state !== "inactive") {
+          interviewMediaRecorderRef.current.stop();
+        }
+      } catch {
+        // Ignore recorder stop errors
+      }
+      interviewMediaRecorderRef.current = null;
+    }
+
+    const stream = interviewStreamRef.current || interviewStream;
+    if (stream) {
+      stream.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+    }
+    interviewStreamRef.current = null;
+    setInterviewStream(null);
+    setInterviewStreamReady(false);
+
+    if (interviewVideoRef.current) {
+      try {
+        interviewVideoRef.current.srcObject = null;
+      } catch {
+        // Ignore srcObject cleanup errors
+      }
+    }
+
+    try {
+      stopInterviewAudioVisualizer();
+    } catch {
+      // Ignore visualizer cleanup errors
+    }
+    setInterviewLiveVolume(0);
+  };
+
+  const stopAllCaptureResources = (options: { cancelPendingRecording?: boolean } = {}) => {
+    if (options.cancelPendingRecording !== false) {
+      recordingRunIdRef.current += 1;
+      currentSessionIdRef.current = null;
+    }
+    stopWebcamCapture();
+    stopInterviewCapture();
+    setIsRecording(false);
+    setIsDebateRecording(false);
+    setIsVivaRecording(false);
+    setIsInterviewRecording(false);
+    setIsInterviewPaused(false);
+  };
+
+  // Clean media streams & audio playback when screen switches or component unmounts
+  useEffect(() => {
+    currentScreenRef.current = currentScreen;
+    const prevScreen = prevScreenRef.current;
+    prevScreenRef.current = currentScreen;
+
+    const webcamScreens: Screen[] = ["jam", "debate", "doc_analyzer", "doc_viva"];
+    const isLeavingWebcamGroup = !webcamScreens.includes(currentScreen);
+    const isSwitchingWebcamModules =
+      prevScreen !== currentScreen &&
+      webcamScreens.includes(prevScreen) &&
+      webcamScreens.includes(currentScreen);
+
+    if (isLeavingWebcamGroup) {
+      // When moving to "processing" / "doc_processing" from stopRecording, let mediaRecorder.onstop finish uploading.
+      // Only release camera/mic streams and visualizers once not actively recording.
+      const isEncodingTransition = currentScreen === "processing" || currentScreen === "doc_processing";
+      if (!isEncodingTransition) {
+        stopWebcamCapture();
+      } else {
+        if (webcamRef.current?.stream) {
+          webcamRef.current.stream.getTracks().forEach((track) => track.stop());
+        }
+        if (webcamStreamRef.current) {
+          webcamStreamRef.current.getTracks().forEach((track) => track.stop());
+          webcamStreamRef.current = null;
+        }
+        stopAudioVisualizer();
+        setIsStreamReady(false);
+        setIsCameraAvailable(false);
+        setIsMicAvailable(false);
+      }
+    } else if (isSwitchingWebcamModules) {
+      stopWebcamCapture();
+      setWebcamKey((k) => k + 1);
+    }
+
+    if (currentScreen !== "results" && currentScreen !== "doc_results") {
+      stopAllMediaPlayback();
     }
   }, [currentScreen]);
+
+  useEffect(() => {
+    return () => {
+      stopAllCaptureResources({ cancelPendingRecording: true });
+      stopAllMediaPlayback();
+    };
+  }, []);
 
   // Log rendering event for AI Coach
   useEffect(() => {
@@ -420,6 +634,7 @@ export default function Home() {
   }, [currentScreen, coachRecs]);
 
   const resetJamState = () => {
+    currentSessionIdRef.current = null;
     setGeneratedTopic("");
     setGeneratedCategory("");
     setGeneratedDifficulty("Medium");
@@ -441,6 +656,10 @@ export default function Home() {
     setIsRecording(false);
     setRecordedChunks([]);
     setLiveTranscript("");
+    setJamError(null);
+    setFailedJamSessionId(null);
+    setJamRetrying(false);
+    setStreamError("");
     setLiveConfidence(100);
     setLiveWpm(0);
     setResultsLoading(false);
@@ -459,6 +678,8 @@ export default function Home() {
     setDebateChunks([]);
     setLiveTranscript("");
     setDebateError(null);
+    setFailedDebateSessionId(null);
+    setDebateRetrying(false);
     setLiveVolume(0);
     setIsVADActive(false);
     setLiveWpm(0);
@@ -466,14 +687,7 @@ export default function Home() {
   };
 
   const resetInterviewState = () => {
-    if (interviewStream) {
-      try {
-        interviewStream.getTracks().forEach((t) => t.stop());
-      } catch (err) {
-        console.error("Failed to stop interview stream tracks:", err);
-      }
-    }
-    setInterviewStream(null);
+    stopInterviewCapture();
     setInterviewRole("Software Engineer");
     setInterviewRound("Technical");
     setInterviewSessionId("");
@@ -491,13 +705,10 @@ export default function Home() {
     setInterviewCameraEnabled(true);
     setInterviewMicEnabled(true);
     setInterviewErrorMsg("");
+    setFailedInterviewSessionId(null);
+    setInterviewRetrying(false);
     setIsInterviewAnalyzing(false);
     setInterviewLiveVolume(0);
-    try {
-      stopInterviewAudioVisualizer();
-    } catch (err) {
-      console.error("Failed to stop visualizer:", err);
-    }
   };
 
   const resetDocAnalyzerState = () => {
@@ -509,7 +720,12 @@ export default function Home() {
     setDocAnalyzerMode("presentation");
     setVivaModeOption("viva");
     setActiveDocSession(null);
+    setDocSessionVideoUrl(null);
+    setDocVideoPlaying(false);
     setDocSessionLoading(false);
+    setDocError(null);
+    setFailedDocSessionId(null);
+    setDocRetrying(false);
     setActiveVivaSession(null);
     setVivaCurrentQuestionIdx(0);
     setIsVivaRecording(false);
@@ -518,39 +734,51 @@ export default function Home() {
     setVivaSubmittingAnswer(false);
     setVivaRecordedChunks([]);
     setVivaShowResults(false);
+    setVivaError(null);
     setLiveTranscript("");
   };
 
   const handleNavigation = (screen: Screen, push = true) => {
-    if (interviewStream) {
-      try {
-        interviewStream.getTracks().forEach((t) => t.stop());
-      } catch (err) {
-        console.error("Failed to stop tracks on navigation:", err);
-      }
-      setInterviewStream(null);
+    // Always stop active audio/video playback, close player modals, and stop live capture on module switch
+    stopAllMediaPlayback();
+    setVideoPlayerSessionId(null);
+    setDocSessionVideoUrl(null);
+    setDocVideoPlaying(false);
+    stopAllCaptureResources({ cancelPendingRecording: true });
+
+    if (screen !== "results" && screen !== "processing") {
+      setActiveSession(null);
     }
-    if (isRecording) {
-      setIsRecording(false);
+    if (screen !== "doc_results" && screen !== "doc_processing") {
+      setActiveDocSession(null);
     }
-    if (isInterviewRecording) {
-      setIsInterviewRecording(false);
-    }
-    if (isDebateRecording) {
-      setIsDebateRecording(false);
-    }
-    if (isVivaRecording) {
-      setIsVivaRecording(false);
+    if (screen !== "doc_viva") {
+      setActiveVivaSession(null);
     }
 
     if (screen === "jam") {
       resetJamState();
-    } else if (screen === "debate") {
       resetDebateState();
-    } else if (screen === "interview") {
       resetInterviewState();
-    } else if (screen === "doc_analyzer") {
       resetDocAnalyzerState();
+      setWebcamKey((k) => k + 1);
+    } else if (screen === "debate") {
+      resetJamState();
+      resetDebateState();
+      resetInterviewState();
+      resetDocAnalyzerState();
+      setWebcamKey((k) => k + 1);
+    } else if (screen === "interview") {
+      resetJamState();
+      resetDebateState();
+      resetInterviewState();
+      resetDocAnalyzerState();
+    } else if (screen === "doc_analyzer") {
+      resetJamState();
+      resetDebateState();
+      resetInterviewState();
+      resetDocAnalyzerState();
+      setWebcamKey((k) => k + 1);
     } else if (screen === "dashboard" || screen === "auth") {
       resetJamState();
       resetDebateState();
@@ -612,8 +840,10 @@ export default function Home() {
       window.history.pushState({ screen }, "", path);
     }
 
+    currentScreenRef.current = screen;
     setCurrentScreen(screen);
   };
+  handleNavigationRef.current = handleNavigation;
 
   // Save state to localStorage to persist across refreshes
   useEffect(() => {
@@ -660,55 +890,63 @@ export default function Home() {
     }
   }, [currentScreen, activeSession, activeDocSession, activeVivaSession, debateSessionId, debateTopic, debateDifficulty, debateOpponentArg, debateUserArg, debateScorecard, user]);
 
+  const handleRetryResultSessionTranscription = async () => {
+    if (!activeSession?.id) return;
+    setRetryingResultSessionId(activeSession.id);
+    setProcessingMessage("Retrying Groq Whisper transcription...");
+    try {
+      await api.retrySessionTranscription(activeSession.id);
+      const refreshed = await api.pollUntilComplete(
+        activeSession.id,
+        (_status, elapsed) => {
+          setProcessingMessage(`Retrying transcription & AI evaluation... (${Math.round(elapsed / 1000)}s elapsed)`);
+        }
+      );
+      setActiveSession(refreshed);
+      fetchDashboardData();
+      fetchCoachData();
+    } catch (e: any) {
+      console.warn("[Results] Retry transcription failed:", e?.message || e);
+      alert(e?.message || "Retry transcription failed.");
+    } finally {
+      setRetryingResultSessionId(null);
+    }
+  };
+
+  const renderTranscriptionErrorBanner = (
+    message: string | null,
+    onRetry?: (() => void) | null,
+    retrying?: boolean
+  ) => {
+    if (!message) return null;
+    return (
+      <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-semibold px-4 py-3 rounded-xl flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-start gap-2 min-w-0 flex-1">
+          <AlertTriangle className="h-4 w-4 text-red-500 shrink-0 mt-0.5" />
+          <span className="break-words">{message}</span>
+        </div>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={Boolean(retrying)}
+            className="bg-red-600 hover:bg-red-700 disabled:bg-red-300 text-white text-[11px] font-bold px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+          >
+            {retrying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+            Retry Transcription
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const loadUserProfile = async () => {
     try {
       const profile = await api.getMe();
       setUser(profile);
       fetchDashboardData();
-      
+
       let initialScreen: Screen = "dashboard";
-      let sessionToLoad = localStorage.getItem("twinai_active_session_id");
-      let docSessionToLoad = localStorage.getItem("twinai_active_doc_session_id");
-      let vivaSessionToLoad = localStorage.getItem("twinai_active_viva_session_id");
-      let debSessId = localStorage.getItem("twinai_debate_session_id");
-
-      if (debSessId) {
-        setDebateSessionId(debSessId);
-        setDebateTopic(localStorage.getItem("twinai_debate_topic") || "");
-        setDebateDifficulty(localStorage.getItem("twinai_debate_difficulty") || "Intermediate");
-        setDebateOpponentArg(localStorage.getItem("twinai_debate_opponent_arg") || "");
-        setDebateUserArg(localStorage.getItem("twinai_debate_user_arg") || "");
-        const card = localStorage.getItem("twinai_debate_scorecard");
-        if (card) setDebateScorecard(JSON.parse(card));
-      }
-
-      if (sessionToLoad) {
-        try {
-          const s = await api.getSession(sessionToLoad);
-          setActiveSession(s);
-        } catch (e) {
-          console.error("Failed to recover active session:", e);
-        }
-      }
-
-      if (docSessionToLoad) {
-        try {
-          const ds = await api.getDocSession(docSessionToLoad);
-          setActiveDocSession(ds);
-        } catch (e) {
-          console.error("Failed to recover active doc session:", e);
-        }
-      }
-
-      if (vivaSessionToLoad) {
-        try {
-          const vs = await api.getVivaSession(vivaSessionToLoad);
-          setActiveVivaSession(vs);
-        } catch (e) {
-          console.error("Failed to recover active viva session:", e);
-        }
-      }
-
       const savedScreen = localStorage.getItem("twinai_current_screen") as Screen;
       const validScreens: Screen[] = ["dashboard", "jam", "debate", "interview", "dna", "coach", "history", "doc_analyzer", "sessions", "results", "doc_results", "doc_viva"];
       if (savedScreen && validScreens.includes(savedScreen)) {
@@ -720,7 +958,64 @@ export default function Home() {
           initialScreen = cleanPath;
         }
       }
-      handleNavigation(initialScreen, false);
+
+      // Restore session details ONLY if landing directly on that session's results/active screen
+      if (initialScreen === "results") {
+        const sessionToLoad = localStorage.getItem("twinai_active_session_id");
+        if (sessionToLoad) {
+          try {
+            const s = await api.getSession(sessionToLoad);
+            setActiveSession(s);
+          } catch (e) {
+            console.error("Failed to recover active session:", e);
+            initialScreen = "dashboard";
+          }
+        } else {
+          initialScreen = "dashboard";
+        }
+      } else if (initialScreen === "doc_results") {
+        const docSessionToLoad = localStorage.getItem("twinai_active_doc_session_id");
+        if (docSessionToLoad) {
+          try {
+            const ds = await api.getDocSession(docSessionToLoad);
+            setActiveDocSession(ds);
+          } catch (e) {
+            console.error("Failed to recover active doc session:", e);
+            initialScreen = "dashboard";
+          }
+        } else {
+          initialScreen = "dashboard";
+        }
+      } else if (initialScreen === "doc_viva") {
+        const vivaSessionToLoad = localStorage.getItem("twinai_active_viva_session_id");
+        if (vivaSessionToLoad) {
+          try {
+            const vs = await api.getVivaSession(vivaSessionToLoad);
+            setActiveVivaSession(vs);
+          } catch (e) {
+            console.error("Failed to recover active viva session:", e);
+            initialScreen = "dashboard";
+          }
+        } else {
+          initialScreen = "dashboard";
+        }
+      }
+
+      if (initialScreen === "debate") {
+        handleNavigation("debate", false);
+        const debSessId = localStorage.getItem("twinai_debate_session_id");
+        if (debSessId) {
+          setDebateSessionId(debSessId);
+          setDebateTopic(localStorage.getItem("twinai_debate_topic") || "");
+          setDebateDifficulty(localStorage.getItem("twinai_debate_difficulty") || "Intermediate");
+          setDebateOpponentArg(localStorage.getItem("twinai_debate_opponent_arg") || "");
+          setDebateUserArg(localStorage.getItem("twinai_debate_user_arg") || "");
+          const card = localStorage.getItem("twinai_debate_scorecard");
+          if (card) setDebateScorecard(JSON.parse(card));
+        }
+      } else {
+        handleNavigation(initialScreen, false);
+      }
     } catch (err: any) {
       const hadToken = typeof window !== "undefined" && !!localStorage.getItem("access_token");
       api.logout();
@@ -838,110 +1133,190 @@ export default function Home() {
     }
   };
 
-  const uploadJamSessionVideo = async (blob: Blob) => {
+  const uploadJamSessionVideo = async (blob: Blob, filename = "recording.webm") => {
+    let sessionId = currentSessionIdRef.current;
+    setJamError(null);
+    setFailedJamSessionId(null);
     try {
-      console.log(`[VIDEO_RECORDING_COMPLETE] size=${blob.size} bytes type=${blob.type}`);
-      let sessionId = currentSessionIdRef.current;
+      console.log(`[VIDEO_RECORDING_COMPLETE] size=${blob.size} bytes type=${blob.type} name=${filename}`);
+      const topicTitle = generatedTopic || `Impromptu Speech — ${selectedCategory}`;
       if (!sessionId) {
         const session = await api.createSession(
-          generatedTopic,
-          generatedCategory,
-          generatedDifficulty,
+          topicTitle,
+          generatedCategory || selectedCategory,
+          generatedDifficulty || selectedDifficulty,
           instantStart,
           preparationMode,
           skipPreparation
         );
         sessionId = session.id;
       }
-      
-      console.log(`[JOB_CREATED] session=${sessionId} topic="${generatedTopic}"`);
+
+      console.log(`[JOB_CREATED] session=${sessionId} topic="${topicTitle}"`);
       console.log(`[VIDEO_UPLOAD_STARTED] session=${sessionId} size=${blob.size} bytes`);
-      // Upload video — returns quickly now (background analysis job is queued)
-      await api.uploadVideo(sessionId as string, blob);
+      await api.uploadVideo(sessionId as string, blob, filename);
       console.log(`[VIDEO_UPLOAD_SUCCESS] session=${sessionId}`);
 
-      // Show processing screen while we poll
-      setProcessingMessage("Initializing video upload and queuing AI analysis...");
+      setProcessingMessage("Uploading recording and running Groq Whisper transcription...");
       setCurrentScreen("processing");
 
-      // Poll until analysis_status is 'completed' or 'failed'
       const completedSession = await api.pollUntilComplete(
         sessionId as string,
         (status, elapsed) => {
           const secs = Math.round(elapsed / 1000);
-          setProcessingMessage(`Analyzing Speech Delivery... (${secs}s elapsed)`);
+          setProcessingMessage(`Transcribing & Analyzing Speech Delivery... (${secs}s elapsed)`);
           console.log(`[JAM] Polling... status=${status} elapsed=${secs}s`);
         }
       );
       setActiveSession(completedSession);
-      // Transcript logging
       const _rt = completedSession?.transcript?.raw_transcript || "";
       const _ct = completedSession?.transcript?.corrected_transcript || "";
       console.log("[REPORT_RECEIVED] Analysis complete.");
       console.log(`Transcript Returned To Frontend | raw_transcript length=${_rt.length} | corrected_transcript length=${_ct.length}`);
-      console.log(`Transcript Preview (first 100 chars): "${_rt.slice(0, 100)}"`);
       fetchDashboardData();
       fetchCoachData();
       currentSessionIdRef.current = null;
+      setFailedJamSessionId(null);
       setCurrentScreen("results");
     } catch (e: any) {
-      alert("Recording upload/analysis failed: " + (e.message || e));
+      console.warn("[JAM] Upload/transcription failed:", e?.message || e);
+      setJamError(e?.message || "Transcription or analysis failed.");
+      if (sessionId) {
+        setFailedJamSessionId(sessionId);
+      }
+      currentSessionIdRef.current = null;
       setCurrentScreen("jam");
     }
   };
 
-
-  const uploadDebateSessionVideo = async (blob: Blob) => {
-    setDebateLoading(true);
-    setProcessingMessage("Uploading debate recording and starting AI evaluation...");
-    setDebateError(null);
+  const handleRetryJamTranscription = async () => {
+    if (!failedJamSessionId) return;
+    setJamRetrying(true);
+    setJamError(null);
+    setProcessingMessage("Retrying Groq Whisper transcription...");
     setCurrentScreen("processing");
     try {
-      console.info(`Uploading debate video of size: ${blob.size} bytes`);
-      // Start upload — returns immediately after queuing background job
-      await api.uploadDebateVideo(debateSessionId, blob);
-
-      // Poll until analysis completes
+      await api.retrySessionTranscription(failedJamSessionId);
       const completedSession = await api.pollUntilComplete(
-        debateSessionId,
-        (status, elapsed) => {
+        failedJamSessionId,
+        (_status, elapsed) => {
+          setProcessingMessage(`Retrying transcription & AI analysis... (${Math.round(elapsed / 1000)}s elapsed)`);
+        }
+      );
+      setActiveSession(completedSession);
+      setFailedJamSessionId(null);
+      fetchDashboardData();
+      fetchCoachData();
+      setCurrentScreen("results");
+    } catch (e: any) {
+      console.warn("[JAM] Retry transcription failed:", e?.message || e);
+      setJamError(e?.message || "Retry failed. Please check the recording or try uploading another file.");
+      setCurrentScreen("jam");
+    } finally {
+      setJamRetrying(false);
+    }
+  };
+
+  const handleUploadJamAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const validationError = validateClientMediaFile(file);
+    if (validationError) {
+      setJamError(validationError);
+      return;
+    }
+    stopAllMediaPlayback();
+    await uploadJamSessionVideo(file, file.name);
+  };
+
+  const uploadDebateSessionVideo = async (blob: Blob, sessionIdOverride?: string, filename = "debate.webm") => {
+    const targetSessionId = sessionIdOverride || debateSessionId;
+    if (!targetSessionId) return;
+    setDebateLoading(true);
+    setProcessingMessage("Uploading debate recording and starting Groq Whisper transcription...");
+    setDebateError(null);
+    setFailedDebateSessionId(null);
+    setCurrentScreen("processing");
+    try {
+      console.info(`Uploading debate media of size: ${blob.size} bytes`);
+      await api.uploadDebateVideo(targetSessionId, blob, filename);
+
+      const completedSession = await api.pollUntilComplete(
+        targetSessionId,
+        (_status, elapsed) => {
           const secs = Math.round(elapsed / 1000);
-          setProcessingMessage(`Fusing audio-visual metrics & generating opponent counter-argument... (${secs}s elapsed)`);
+          setProcessingMessage(`Transcribing argument & generating opponent rebuttal... (${secs}s elapsed)`);
         }
       );
 
-      // Extract results from debate session relationship
       const ds = completedSession.debate_session;
       if (ds) {
         setDebateOpponentArg(ds.opponent_argument || "");
         setDebateScorecard(ds.scorecard || null);
       }
       setDebateUserArg(completedSession.transcript?.raw_transcript || "");
+      setFailedDebateSessionId(null);
 
       console.info("Upload completed");
       fetchDashboardData();
       fetchCoachData();
       setCurrentScreen("debate");
     } catch (e: any) {
-      console.error("Debate evaluation failed:", e);
-      let errorMsg = "Audio upload failed.";
-      const errorString = String(e.message || e).toLowerCase();
-      
-      if (errorString.includes("transcription") || errorString.includes("groq") || errorString.includes("whisper") || errorString.includes("unavailable")) {
-        errorMsg = "Transcription service unavailable.";
-      } else if (errorString.includes("no audio") || errorString.includes("empty audio") || errorString.includes("no speech")) {
-        errorMsg = "No audio detected.";
-      } else if (errorString.includes("too short") || errorString.includes("duration")) {
-        errorMsg = "Recording too short.";
-      } else if (errorString.includes("permission")) {
-        errorMsg = "Microphone permission denied.";
-      }
-      
-      setDebateError(errorMsg);
+      console.warn("Debate evaluation failed:", e?.message || e);
+      setDebateError(e?.message || "Transcription or debate evaluation failed. Please click Retry Transcription.");
+      setFailedDebateSessionId(targetSessionId);
       setCurrentScreen("debate");
     } finally {
       setDebateLoading(false);
     }
+  };
+
+  const handleRetryDebateTranscription = async () => {
+    const targetSessionId = failedDebateSessionId || debateSessionId;
+    if (!targetSessionId) return;
+    setDebateRetrying(true);
+    setDebateError(null);
+    setProcessingMessage("Retrying debate audio transcription...");
+    setCurrentScreen("processing");
+    try {
+      await api.retrySessionTranscription(targetSessionId);
+      const completedSession = await api.pollUntilComplete(
+        targetSessionId,
+        (_status, elapsed) => {
+          setProcessingMessage(`Retrying debate transcription & scoring... (${Math.round(elapsed / 1000)}s elapsed)`);
+        }
+      );
+      const ds = completedSession.debate_session;
+      if (ds) {
+        setDebateOpponentArg(ds.opponent_argument || "");
+        setDebateScorecard(ds.scorecard || null);
+      }
+      setDebateUserArg(completedSession.transcript?.raw_transcript || "");
+      setFailedDebateSessionId(null);
+      fetchDashboardData();
+      fetchCoachData();
+      setCurrentScreen("debate");
+    } catch (e: any) {
+      console.warn("[Debate] Retry failed:", e?.message || e);
+      setDebateError(e?.message || "Retry transcription failed.");
+      setCurrentScreen("debate");
+    } finally {
+      setDebateRetrying(false);
+    }
+  };
+
+  const handleUploadDebateAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !debateSessionId) return;
+    const validationError = validateClientMediaFile(file);
+    if (validationError) {
+      setDebateError(validationError);
+      return;
+    }
+    stopAllMediaPlayback();
+    await uploadDebateSessionVideo(file, debateSessionId, file.name);
   };
 
   // JAM Prep Operations
@@ -1075,9 +1450,12 @@ export default function Home() {
     startRecordingSession();
   };
 
-  const uploadDocSessionVideo = async (blob: Blob) => {
+  const uploadDocSessionVideo = async (blob: Blob, filename = "doc_recording.webm") => {
+    let createdSessionId: string | null = null;
+    setDocError(null);
+    setFailedDocSessionId(null);
     try {
-      setProcessingMessage("Uploading video explanation & triggering comparative report...");
+      setProcessingMessage("Uploading recording & running Groq Whisper transcription...");
       setCurrentScreen("doc_processing");
       const session = await api.createDocSession(
         uploadedDoc.id,
@@ -1088,24 +1466,72 @@ export default function Home() {
         preparationMode,
         skipPreparation
       );
-      await api.uploadDocVideo(session.id, blob);
+      createdSessionId = session.id;
+      await api.uploadDocVideo(session.id, blob, filename);
 
       const completedSession = await api.pollDocSessionUntilComplete(
         session.id,
-        (status, elapsed) => {
+        (_status, elapsed) => {
           const secs = Math.round(elapsed / 1000);
-          setProcessingMessage(`Generating cross-document alignment & scoring presentation details... (${secs}s elapsed)`);
+          setProcessingMessage(`Transcribing & scoring against source document... (${secs}s elapsed)`);
         }
       );
 
       setActiveDocSession(completedSession);
+      setFailedDocSessionId(null);
       fetchDashboardData();
       fetchCoachData();
       setCurrentScreen("doc_results");
     } catch (e: any) {
-      alert("Recording upload/analysis failed: " + (e.message || e));
-      handleNavigation("doc_analyzer");
+      console.warn("[DocSession] Upload/transcription failed:", e?.message || e);
+      setDocError(e?.message || "Transcription or document analysis failed.");
+      if (createdSessionId) {
+        setFailedDocSessionId(createdSessionId);
+      }
+      setCurrentScreen("doc_analyzer");
     }
+  };
+
+  const handleRetryDocTranscription = async (sessionIdOverride?: string) => {
+    const targetId = sessionIdOverride || failedDocSessionId || activeDocSession?.id;
+    if (!targetId) return;
+    setDocRetrying(true);
+    setDocError(null);
+    setProcessingMessage("Retrying Groq Whisper transcription for document session...");
+    setCurrentScreen("doc_processing");
+    try {
+      await api.retryDocSessionTranscription(targetId);
+      const completedSession = await api.pollDocSessionUntilComplete(
+        targetId,
+        (_status, elapsed) => {
+          setProcessingMessage(`Retrying document transcription & grading... (${Math.round(elapsed / 1000)}s elapsed)`);
+        }
+      );
+      setActiveDocSession(completedSession);
+      setFailedDocSessionId(null);
+      fetchDashboardData();
+      fetchCoachData();
+      setCurrentScreen("doc_results");
+    } catch (e: any) {
+      console.warn("[DocSession] Retry failed:", e?.message || e);
+      setDocError(e?.message || "Retry transcription failed.");
+      setCurrentScreen(activeDocSession?.report ? "doc_results" : "doc_analyzer");
+    } finally {
+      setDocRetrying(false);
+    }
+  };
+
+  const handleUploadDocAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !uploadedDoc || !selectedDocTopic) return;
+    const validationError = validateClientMediaFile(file);
+    if (validationError) {
+      setDocError(validationError);
+      return;
+    }
+    stopAllMediaPlayback();
+    await uploadDocSessionVideo(file, file.name);
   };
 
   // Viva helper methods
@@ -1126,11 +1552,24 @@ export default function Home() {
   };
 
   const handleStartVivaRecording = () => {
-    const stream = webcamRef.current?.stream;
+    const stream = webcamRef.current?.stream || webcamStreamRef.current;
     if (!stream) {
       alert("Camera preview stream not available. Please allow permissions first.");
       return;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stale recorder errors
+      }
+      mediaRecorderRef.current = null;
+    }
+
+    stopAllMediaPlayback();
+    const runId = ++recordingRunIdRef.current;
     setVivaRecordedChunks([]);
     setVivaRecordingTimer(45);
     setIsVivaRecording(true);
@@ -1148,6 +1587,7 @@ export default function Home() {
       
       const chunks: Blob[] = [];
       mediaRecorder.ondataavailable = (event) => {
+        if (runId !== recordingRunIdRef.current) return;
         if (event.data && event.data.size > 0) {
           chunks.push(event.data);
           setVivaRecordedChunks((prev) => [...prev, event.data]);
@@ -1155,6 +1595,12 @@ export default function Home() {
       };
 
       mediaRecorder.onstop = async () => {
+        if (mediaRecorderRef.current === mediaRecorder) {
+          mediaRecorderRef.current = null;
+        }
+        if (runId !== recordingRunIdRef.current) {
+          return;
+        }
         const videoBlob = new Blob(chunks, { type: "video/webm" });
         await submitVivaAnswerToBackend(videoBlob);
       };
@@ -1162,6 +1608,7 @@ export default function Home() {
       mediaRecorder.start(250);
     } catch (e: any) {
       console.error("Failed starting Viva MediaRecorder:", e);
+      setIsVivaRecording(false);
       alert("Failed to start recording: " + e.message);
     }
   };
@@ -1175,12 +1622,14 @@ export default function Home() {
     }
   };
 
-  const submitVivaAnswerToBackend = async (blob: Blob) => {
+  const submitVivaAnswerToBackend = async (blob: Blob, filename = "viva_recording.webm") => {
+    setVivaError(null);
     try {
       const updatedViva = await api.submitVivaAnswer(
         activeVivaSession.id,
         vivaCurrentQuestionIdx,
-        blob
+        blob,
+        filename
       );
       setActiveVivaSession(updatedViva);
       
@@ -1193,10 +1642,25 @@ export default function Home() {
         fetchCoachData();
       }
     } catch (err: any) {
-      alert("Failed to grade answer: " + (err.message || err));
+      console.warn("[Viva] Transcription/grading failed:", err?.message || err);
+      setVivaError(err?.message || "Failed to transcribe or grade answer. Please try again.");
     } finally {
       setVivaSubmittingAnswer(false);
     }
+  };
+
+  const handleUploadVivaAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !activeVivaSession) return;
+    const validationError = validateClientMediaFile(file);
+    if (validationError) {
+      setVivaError(validationError);
+      return;
+    }
+    stopAllMediaPlayback();
+    setVivaSubmittingAnswer(true);
+    await submitVivaAnswerToBackend(file, file.name);
   };
 
   // Format MM:SS for timer display
@@ -1209,11 +1673,35 @@ export default function Home() {
 
 
   const startRecordingSession = async () => {
-    const stream = webcamRef.current?.stream;
+    const stream = webcamRef.current?.stream || webcamStreamRef.current;
     if (!stream) {
       setStreamError("Webcam stream is not available.");
       return;
     }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stale recorder errors
+      }
+      mediaRecorderRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // Ignore stale WS errors
+      }
+      wsRef.current = null;
+    }
+
+    stopAllMediaPlayback();
+    const runId = ++recordingRunIdRef.current;
+    const recordingScreen = currentScreenRef.current;
+    currentSessionIdRef.current = null;
+
     setRecordedChunks([]);
     setRecordingTimer(generatedEstTime);
     
@@ -1238,7 +1726,7 @@ export default function Home() {
     }
 
     try {
-      if (currentScreen !== "doc_analyzer") {
+      if (recordingScreen !== "doc_analyzer") {
         try {
           const session = await api.createSession(
             generatedTopic,
@@ -1248,21 +1736,21 @@ export default function Home() {
             preparationMode,
             skipPreparation
           );
+          if (runId !== recordingRunIdRef.current) {
+            return;
+          }
           currentSessionIdRef.current = session.id;
           
           // Reconnectable WebSocket connection helper
           const connectWebSocket = (sessionId: string) => {
-            if (!currentSessionIdRef.current) {
+            if (!currentSessionIdRef.current || runId !== recordingRunIdRef.current) {
               console.log("[WebSocket] Skipping connection: not recording.");
               return;
             }
             
             try {
               const token = localStorage.getItem("access_token") || "";
-              const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
-              const host = window.location.host;
-              const wsHost = host.includes("3000") ? host.replace("3000", "8000") : host;
-              const wsUrl = `${wsProto}//${wsHost}/api/jam/session/${sessionId}/realtime?token=${token}`;
+              const wsUrl = getWebSocketUrl(`/api/jam/session/${sessionId}/realtime?token=${token}`);
               
               console.log("[WebSocket] Connecting to:", wsUrl);
               const socket = new WebSocket(wsUrl);
@@ -1274,6 +1762,7 @@ export default function Home() {
               };
               
               socket.onmessage = (event) => {
+                if (runId !== recordingRunIdRef.current) return;
                 try {
                   const data = JSON.parse(event.data);
                   if (data.type === "metrics") {
@@ -1285,9 +1774,11 @@ export default function Home() {
                     if (data.confidence_level) setLiveConfidenceLevel(data.confidence_level);
                     if (data.suggestions) setLiveSuggestions(data.suggestions);
                     if (data.transcript) setLiveTranscript(data.transcript);
+                  } else if (data.type === "error") {
+                    setStreamError(data.message || "Real-time transcription service error.");
                   }
                 } catch (err) {
-                  console.error("[WebSocket] Failed to parse message:", err);
+                  console.warn("[WebSocket] Failed to parse message:", err);
                 }
               };
               
@@ -1297,7 +1788,10 @@ export default function Home() {
                 }
                 
                 // Determine if we stopped intentionally by checking if media recorder is stopped/stopping
-                const isStillRecording = mediaRecorderRef.current && mediaRecorderRef.current.state === "recording";
+                const isStillRecording =
+                  runId === recordingRunIdRef.current &&
+                  mediaRecorderRef.current &&
+                  mediaRecorderRef.current.state === "recording";
                 if (isStillRecording) {
                   console.log("[WebSocket] Disconnected unexpectedly");
                   setIsCoachDisconnected(true);
@@ -1328,11 +1822,16 @@ export default function Home() {
         }
       }
 
+      if (runId !== recordingRunIdRef.current) {
+        return;
+      }
+
       const mediaRecorder = new MediaRecorder(stream, options);
       mediaRecorderRef.current = mediaRecorder;
       
       const chunks: Blob[] = [];
       mediaRecorder.ondataavailable = async (event) => {
+        if (runId !== recordingRunIdRef.current) return;
         if (event.data && event.data.size > 0) {
           chunks.push(event.data);
           setRecordedChunks((prev) => [...prev, event.data]);
@@ -1342,7 +1841,7 @@ export default function Home() {
             const arrayBuffer = await event.data.arrayBuffer();
             
             // STRICT RUNTIME NULL AND OPEN CHECK (prevents race condition crashes when wsRef is cleared in onstop)
-            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            if (runId === recordingRunIdRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
               wsRef.current.send(arrayBuffer);
               console.log("[WebSocket] Chunk Sent");
             } else {
@@ -1355,6 +1854,9 @@ export default function Home() {
       };
 
       mediaRecorder.onstop = async () => {
+        if (mediaRecorderRef.current === mediaRecorder) {
+          mediaRecorderRef.current = null;
+        }
         // Stop connection safely only after MediaRecorder has completely stopped emitting chunks
         if (wsRef.current) {
           if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -1363,9 +1865,13 @@ export default function Home() {
           wsRef.current.close();
           wsRef.current = null;
         }
+
+        if (runId !== recordingRunIdRef.current) {
+          return;
+        }
         
         const videoBlob = new Blob(chunks, { type: "video/webm" });
-        if (currentScreen === "doc_analyzer") {
+        if (recordingScreen === "doc_analyzer") {
           await uploadDocSessionVideo(videoBlob);
         } else {
           await uploadJamSessionVideo(videoBlob);
@@ -1374,11 +1880,23 @@ export default function Home() {
 
       mediaRecorder.start(250);
     } catch (e: any) {
+      setIsRecording(false);
       setStreamError("Failed starting MediaRecorder: " + e.message);
     }
   };
 
   const handleUserMedia = (stream: MediaStream) => {
+    const webcamScreens: Screen[] = ["jam", "debate", "doc_analyzer", "doc_viva"];
+    if (!webcamScreens.includes(currentScreenRef.current)) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+
+    if (webcamStreamRef.current && webcamStreamRef.current !== stream) {
+      webcamStreamRef.current.getTracks().forEach((track) => track.stop());
+    }
+    webcamStreamRef.current = stream;
+
     console.info("Webcam preview initialized successfully.");
     setIsStreamReady(true);
     setCameraErrorMsg("");
@@ -1393,7 +1911,7 @@ export default function Home() {
     setIsCameraAvailable(hasVideo);
     setIsMicAvailable(hasAudio);
     
-    if (currentScreen === "debate") {
+    if (currentScreenRef.current === "debate") {
       if (!hasAudio) {
         setDebateError("Microphone permission denied.");
       } else {
@@ -1499,10 +2017,17 @@ export default function Home() {
   };
 
   const stopAudioVisualizer = () => {
-    if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
-    if (audioContextRef.current) audioContextRef.current.close();
+    if (animationFrameId.current) {
+      cancelAnimationFrame(animationFrameId.current);
+      animationFrameId.current = null;
+    }
+    if (audioContextRef.current) {
+      if (audioContextRef.current.state !== "closed") {
+        audioContextRef.current.close().catch(() => {});
+      }
+      audioContextRef.current = null;
+    }
     analyserRef.current = null;
-    audioContextRef.current = null;
   };
 
   // Debate arena workflows
@@ -1527,7 +2052,7 @@ export default function Home() {
       return; // prevent double recording
     }
 
-    const stream = webcamRef.current?.stream;
+    const stream = webcamRef.current?.stream || webcamStreamRef.current;
     if (!stream) {
       setDebateError("Camera preview stream not available. Please allow permissions first.");
       return;
@@ -1540,6 +2065,21 @@ export default function Home() {
       setDebateError("Microphone permission denied.");
       return;
     }
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stale recorder errors
+      }
+      mediaRecorderRef.current = null;
+    }
+
+    stopAllMediaPlayback();
+    const runId = ++recordingRunIdRef.current;
+    const activeDebateId = debateSessionId;
 
     // Resume AudioContext if suspended to ensure volume levels read properly
     if (audioContextRef.current && audioContextRef.current.state === "suspended") {
@@ -1571,6 +2111,7 @@ export default function Home() {
       
       const chunks: Blob[] = [];
       mediaRecorder.ondataavailable = (event) => {
+        if (runId !== recordingRunIdRef.current) return;
         if (event.data && event.data.size > 0) {
           chunks.push(event.data);
           setDebateChunks((prev) => [...prev, event.data]);
@@ -1578,6 +2119,12 @@ export default function Home() {
       };
 
       mediaRecorder.onstop = async () => {
+        if (mediaRecorderRef.current === mediaRecorder) {
+          mediaRecorderRef.current = null;
+        }
+        if (runId !== recordingRunIdRef.current) {
+          return;
+        }
         console.info("Recording stopped");
         const duration = Math.round((Date.now() - debateStartTimeRef.current) / 1000);
         const videoBlob = new Blob(chunks, { type: selectedMimeType || "video/webm" });
@@ -1604,7 +2151,7 @@ export default function Home() {
 
         console.info("Upload initiated");
         setDebateError(null);
-        await uploadDebateSessionVideo(videoBlob);
+        await uploadDebateSessionVideo(videoBlob, activeDebateId);
       };
 
       mediaRecorder.start(250);
@@ -1661,15 +2208,17 @@ export default function Home() {
 
   // ─── Interview Recording Functions ───────────────────────────────────────
 
-  const initializeInterviewMedia = async () => {
+  const initializeInterviewMedia = async (): Promise<MediaStream | null> => {
     console.log("Camera initialization started");
     setInterviewErrorMsg("");
     setInterviewStreamReady(false);
     
     // Stop any existing stream tracks first
-    if (interviewStream) {
-      interviewStream.getTracks().forEach((t) => t.stop());
+    const existingStream = interviewStreamRef.current || interviewStream;
+    if (existingStream) {
+      existingStream.getTracks().forEach((t) => t.stop());
     }
+    interviewStreamRef.current = null;
     stopInterviewAudioVisualizer();
 
     const wantsAudio = interviewRecordingMode !== "video";
@@ -1680,6 +2229,13 @@ export default function Home() {
         audio: wantsAudio,
         video: wantsVideo ? { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" } : false,
       });
+
+      // If user navigated away while waiting for permissions, stop tracks immediately
+      if (currentScreenRef.current !== "interview") {
+        stream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+
       console.log("Stream created");
       if (wantsAudio) {
         console.log("Microphone permission granted");
@@ -1688,15 +2244,18 @@ export default function Home() {
         console.log("Camera permission granted");
       }
       
+      interviewStreamRef.current = stream;
       setInterviewStream(stream);
       setInterviewStreamReady(true);
       
       if (wantsAudio) {
         startInterviewAudioVisualizer(stream);
       }
+      return stream;
     } catch (err: any) {
       console.error("[Interview] Media access error:", err);
       setInterviewErrorMsg(`Media access denied: ${err.message}. Please allow camera/microphone permissions.`);
+      return null;
     }
   };
 
@@ -1704,6 +2263,8 @@ export default function Home() {
     if (interviewStream && interviewVideoRef.current) {
       interviewVideoRef.current.srcObject = interviewStream;
       console.log("Stream attached");
+    } else if (!interviewStream && interviewVideoRef.current) {
+      interviewVideoRef.current.srcObject = null;
     }
   }, [interviewStream]);
 
@@ -1714,11 +2275,8 @@ export default function Home() {
   }, [currentScreen, interviewSessionId, interviewRecordingMode]);
 
   useEffect(() => {
-    if (currentScreen !== "interview" && interviewStream) {
-      interviewStream.getTracks().forEach((t) => t.stop());
-      setInterviewStream(null);
-      setInterviewStreamReady(false);
-      stopInterviewAudioVisualizer();
+    if (currentScreen !== "interview" && (interviewStream || interviewStreamRef.current)) {
+      stopInterviewCapture();
     }
   }, [currentScreen, interviewStream]);
 
@@ -1759,29 +2317,51 @@ export default function Home() {
   };
 
   const stopInterviewAudioVisualizer = () => {
-    if (interviewAnimationFrameRef.current) cancelAnimationFrame(interviewAnimationFrameRef.current);
-    if (interviewAudioContextRef.current) interviewAudioContextRef.current.close().catch(() => {});
+    if (interviewAnimationFrameRef.current) {
+      cancelAnimationFrame(interviewAnimationFrameRef.current);
+      interviewAnimationFrameRef.current = null;
+    }
+    if (interviewAudioContextRef.current) {
+      if (interviewAudioContextRef.current.state !== "closed") {
+        interviewAudioContextRef.current.close().catch(() => {});
+      }
+      interviewAudioContextRef.current = null;
+    }
     interviewAnalyserRef.current = null;
-    interviewAudioContextRef.current = null;
   };
 
   const handleStartInterviewRecording = async () => {
     if (!interviewSessionId) return;
+    if (interviewMediaRecorderRef.current && interviewMediaRecorderRef.current.state !== "inactive") {
+      try {
+        interviewMediaRecorderRef.current.ondataavailable = null;
+        interviewMediaRecorderRef.current.onstop = null;
+        interviewMediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stale recorder errors
+      }
+      interviewMediaRecorderRef.current = null;
+    }
+
+    stopAllMediaPlayback();
+    const runId = ++recordingRunIdRef.current;
+
     setInterviewErrorMsg("");
     setInterviewRecordedBlob(null);
     setInterviewChunks([]);
     setInterviewRecordingTimer(120);
     setIsInterviewPaused(false);
     
-    let stream = interviewStream;
+    let stream = interviewStreamRef.current || interviewStream;
     if (!stream) {
       console.warn("[Interview] Stream not ready. Attempting fallback initialization...");
-      await initializeInterviewMedia();
-      stream = interviewStream;
+      stream = await initializeInterviewMedia();
     }
     
-    if (!stream) {
-      setInterviewErrorMsg("Cannot start recording: camera and microphone stream not ready.");
+    if (!stream || runId !== recordingRunIdRef.current) {
+      if (!stream) {
+        setInterviewErrorMsg("Cannot start recording: camera and microphone stream not ready.");
+      }
       return;
     }
 
@@ -1798,6 +2378,7 @@ export default function Home() {
       
       const chunks: Blob[] = [];
       recorder.ondataavailable = (e) => {
+        if (runId !== recordingRunIdRef.current) return;
         if (e.data?.size > 0) {
           chunks.push(e.data);
           setInterviewChunks([...chunks]);
@@ -1805,11 +2386,22 @@ export default function Home() {
       };
       
       recorder.onstop = () => {
+        if (interviewMediaRecorderRef.current === recorder) {
+          interviewMediaRecorderRef.current = null;
+        }
         console.log("Recording stopped");
-        stream.getTracks().forEach((t) => t.stop());
+        stream!.getTracks().forEach((t) => t.stop());
         stopInterviewAudioVisualizer();
+        if (interviewVideoRef.current) {
+          interviewVideoRef.current.srcObject = null;
+        }
+        interviewStreamRef.current = null;
         setInterviewStream(null);
         setInterviewStreamReady(false);
+
+        if (runId !== recordingRunIdRef.current) {
+          return;
+        }
         
         const blob = new Blob(chunks, { type: mimeType.split(";")[0] });
         setInterviewRecordedBlob(blob);
@@ -1856,36 +2448,82 @@ export default function Home() {
     initializeInterviewMedia();
   };
 
-  const handleAnalyzeInterviewRecording = async () => {
-    if (!interviewRecordedBlob || !interviewSessionId) return;
+  const handleAnalyzeInterviewRecording = async (blobOverride?: Blob, filenameOverride = "interview.webm") => {
+    const blobToUpload = blobOverride || interviewRecordedBlob;
+    if (!blobToUpload || !interviewSessionId) return;
     setIsInterviewAnalyzing(true);
     setInterviewErrorMsg("");
-    setProcessingMessage("Uploading interview response and queuing AI evaluator...");
+    setFailedInterviewSessionId(null);
+    setProcessingMessage("Uploading interview response and running Groq Whisper transcription...");
     setCurrentScreen("processing");
     console.log("Upload started");
     try {
-      await api.uploadInterviewVideo(interviewSessionId, interviewRecordedBlob);
+      await api.uploadInterviewVideo(interviewSessionId, blobToUpload, filenameOverride);
       console.log("Upload completed");
       
       const completedSession = await api.pollUntilComplete(
         interviewSessionId,
-        (status, elapsed) => {
+        (_status, elapsed) => {
           const secs = Math.round(elapsed / 1000);
-          setProcessingMessage(`Analyzing answer content, acoustic metrics & eye contact... (${secs}s elapsed)`);
+          setProcessingMessage(`Transcribing & analyzing answer content, acoustic metrics & eye contact... (${secs}s elapsed)`);
         }
       );
 
       setActiveSession(completedSession);
+      setFailedInterviewSessionId(null);
       fetchDashboardData();
       fetchCoachData();
       setCurrentScreen("results");
     } catch (e: any) {
-      setInterviewErrorMsg(`Analysis failed: ${e.message || String(e)}`);
-      console.error("[Interview] Analysis upload failed:", e);
+      console.warn("[Interview] Analysis upload failed:", e?.message || e);
+      setInterviewErrorMsg(e?.message || "Transcription or analysis failed. Please click Retry Transcription.");
+      setFailedInterviewSessionId(interviewSessionId);
       setCurrentScreen("interview");
     } finally {
       setIsInterviewAnalyzing(false);
     }
+  };
+
+  const handleRetryInterviewTranscription = async () => {
+    const targetId = failedInterviewSessionId || interviewSessionId;
+    if (!targetId) return;
+    setInterviewRetrying(true);
+    setInterviewErrorMsg("");
+    setProcessingMessage("Retrying Groq Whisper transcription for interview...");
+    setCurrentScreen("processing");
+    try {
+      await api.retrySessionTranscription(targetId);
+      const completedSession = await api.pollUntilComplete(
+        targetId,
+        (_status, elapsed) => {
+          setProcessingMessage(`Retrying interview transcription & evaluation... (${Math.round(elapsed / 1000)}s elapsed)`);
+        }
+      );
+      setActiveSession(completedSession);
+      setFailedInterviewSessionId(null);
+      fetchDashboardData();
+      fetchCoachData();
+      setCurrentScreen("results");
+    } catch (e: any) {
+      console.warn("[Interview] Retry failed:", e?.message || e);
+      setInterviewErrorMsg(e?.message || "Retry transcription failed.");
+      setCurrentScreen("interview");
+    } finally {
+      setInterviewRetrying(false);
+    }
+  };
+
+  const handleUploadInterviewAudioFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !interviewSessionId) return;
+    const validationError = validateClientMediaFile(file);
+    if (validationError) {
+      setInterviewErrorMsg(validationError);
+      return;
+    }
+    stopAllMediaPlayback();
+    await handleAnalyzeInterviewRecording(file, file.name);
   };
 
   const handleResetInterview = () => {
@@ -2310,6 +2948,10 @@ export default function Home() {
   };
 
   const handleViewSessionFromHistory = async (sessionId: string, sessionType: string) => {
+    stopAllMediaPlayback();
+    setVideoPlayerSessionId(null);
+    setDocSessionVideoUrl(null);
+    setDocVideoPlaying(false);
     setResultsLoading(true);
     try {
       if (sessionType === "document") {
@@ -2640,6 +3282,11 @@ export default function Home() {
                 {cameraErrorMsg}
               </div>
             )}
+            {renderTranscriptionErrorBanner(
+              docError,
+              failedDocSessionId ? () => handleRetryDocTranscription(failedDocSessionId) : null,
+              docRetrying
+            )}
 
             {/* Always 2-column layout: Webcam LEFT, Controls RIGHT */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -2648,8 +3295,11 @@ export default function Home() {
               <div className="lg:col-span-2 flex flex-col gap-4">
                 <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-900 aspect-video shadow-sm flex items-center justify-center">
                   <Webcam
-                    key={webcamKey}
+                    key={`doc-${webcamKey}`}
                     audio={true}
+                    muted={true}
+                    playsInline
+                    data-live-preview="true"
                     ref={webcamRef}
                     onUserMedia={handleUserMedia}
                     onUserMediaError={handleUserMediaError}
@@ -2856,15 +3506,14 @@ export default function Home() {
                                 <h4 className="font-bold text-slate-800 text-xs mt-1 leading-relaxed">"{topic.topic}"</h4>
                               </div>
                               <button onClick={() => handleSelectDocTopic(topic)}
-                                disabled={!isCameraAvailable || !isMicAvailable}
-                                className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold text-[10px] py-1.5 px-3 rounded-lg shrink-0 cursor-pointer shadow-sm transition-colors">
+                                className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-[10px] py-1.5 px-3 rounded-lg shrink-0 cursor-pointer shadow-sm transition-colors">
                                 Select
                               </button>
                             </div>
                           ))}
                         </div>
                         {(!isCameraAvailable || !isMicAvailable) && (
-                          <p className="text-[9px] text-amber-600 font-bold text-center">⚠ Allow camera &amp; mic access before selecting a topic.</p>
+                          <p className="text-[9px] text-amber-600 font-bold text-center">You can select a topic and upload an audio/video file, or allow camera &amp; mic access to record live.</p>
                         )}
                       </div>
                     )}
@@ -2916,8 +3565,12 @@ export default function Home() {
                           className="w-full bg-slate-100 hover:bg-slate-200 disabled:bg-slate-50 disabled:text-slate-300 text-slate-700 font-bold text-xs py-3.5 rounded-xl cursor-pointer border border-slate-200/50 flex items-center justify-center gap-2 transition-all">
                           <Clock className="w-4 h-4 text-slate-500" /> Start Preparation Timer
                         </button>
+                        <label className="w-full bg-white hover:bg-slate-50 text-indigo-700 font-bold text-xs py-3 rounded-xl cursor-pointer border border-indigo-200 flex items-center justify-center gap-2 transition-all">
+                          <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadDocAudioFile} className="hidden" />
+                          <Upload className="w-4 h-4" /> Upload Audio / Video File
+                        </label>
                         {(!isCameraAvailable || !isMicAvailable) && (
-                          <p className="text-[9px] text-amber-600 font-bold text-center">⚠ Camera &amp; mic must be connected to start.</p>
+                          <p className="text-[9px] text-amber-600 font-bold text-center">Camera &amp; mic required for live recording, or upload a recording above.</p>
                         )}
                       </div>
                     )}
@@ -3076,10 +3729,16 @@ export default function Home() {
                 </div>
                 <div className="relative bg-black rounded-xl overflow-hidden border border-slate-950 flex items-center justify-center max-w-2xl mx-auto w-full" style={{ aspectRatio: "16/9" }}>
                   <SafeVideo
+                    key={activeDocSession.id}
+                    ref={docVideoPlayerRef}
                     src={docSessionVideoUrl}
                     controls
                     playsInline
+                    preload="metadata"
                     className="w-full h-full object-contain"
+                    onPlay={() => setDocVideoPlaying(true)}
+                    onPause={() => setDocVideoPlaying(false)}
+                    onEnded={() => setDocVideoPlaying(false)}
                     fallback={
                       <div className="flex flex-col items-center justify-center gap-2 text-slate-500 w-full h-full">
                         <span className="text-[10px] opacity-50 font-semibold">Recording not yet available</span>
@@ -3088,6 +3747,42 @@ export default function Home() {
                     _debugName="DocSessionVideoPlayer"
                   />
                 </div>
+                {docSessionVideoUrl && (
+                  <div className="flex items-center justify-center gap-2 pt-1">
+                    {!docVideoPlaying ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const el = docVideoPlayerRef.current;
+                          if (!el) return;
+                          pauseOtherMediaElements(el);
+                          el.play().catch(() => {});
+                        }}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Play className="w-3.5 h-3.5" /> Play
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => docVideoPlayerRef.current?.pause()}
+                        className="bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Pause className="w-3.5 h-3.5" /> Pause
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopElementPlayback(docVideoPlayerRef.current);
+                        setDocVideoPlaying(false);
+                      }}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] font-bold px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Square className="w-3.5 h-3.5" /> Stop
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm text-center py-6">
@@ -3303,6 +3998,17 @@ export default function Home() {
                     <p className="text-xs text-slate-600 bg-slate-50 p-4 border border-slate-100 rounded-xl leading-relaxed italic max-h-[240px] overflow-y-auto">
                       &ldquo;{activeDocSession.transcript?.raw_transcript || activeDocSession.transcript?.corrected_transcript || activeDocSession.raw_transcript || "Transcript unavailable."}&rdquo;
                     </p>
+                    {!(activeDocSession.transcript?.raw_transcript || activeDocSession.transcript?.corrected_transcript || activeDocSession.raw_transcript) && activeDocSession.id && (
+                      <button
+                        type="button"
+                        onClick={() => handleRetryDocTranscription(activeDocSession.id)}
+                        disabled={docRetrying}
+                        className="w-fit bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 text-white text-[11px] font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {docRetrying ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                        Retry Transcription
+                      </button>
+                    )}
                   </div>
                   <div className="flex flex-col gap-3">
                     <h4 className="text-xs font-extrabold text-slate-700 uppercase">Expected Answer / Key Highlights</h4>
@@ -3373,8 +4079,11 @@ export default function Home() {
                   <div className="lg:col-span-2 flex flex-col gap-4 bg-white border border-slate-200 p-5 rounded-3xl shadow-sm">
                     <div className="relative rounded-2xl overflow-hidden bg-slate-950 aspect-video flex items-center justify-center border border-slate-800">
                       <Webcam
-                        key={webcamKey}
+                        key={`viva-${webcamKey}`}
                         audio={true}
+                        muted={true}
+                        playsInline
+                        data-live-preview="true"
                         ref={webcamRef}
                         onUserMedia={handleUserMedia}
                         onUserMediaError={handleUserMediaError}
@@ -3402,15 +4111,23 @@ export default function Home() {
                       )}
                     </div>
 
-                    <div className="flex gap-4">
+                    {renderTranscriptionErrorBanner(vivaError, null, false)}
+
+                    <div className="flex gap-3 flex-wrap">
                       {!isVivaRecording ? (
-                        <button
-                          onClick={handleStartVivaRecording}
-                          disabled={vivaSubmittingAnswer || !isCameraAvailable}
-                          className="flex-1 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-100 disabled:text-slate-400 text-white font-bold text-xs py-3 rounded-xl flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
-                        >
-                          <Mic className="w-4 h-4" /> Start Speaking / Answer
-                        </button>
+                        <>
+                          <button
+                            onClick={handleStartVivaRecording}
+                            disabled={vivaSubmittingAnswer || !isCameraAvailable}
+                            className="flex-1 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-100 disabled:text-slate-400 text-white font-bold text-xs py-3 rounded-xl flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                          >
+                            <Mic className="w-4 h-4" /> Start Speaking / Answer
+                          </button>
+                          <label className={`bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200 font-bold text-xs py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition-colors ${vivaSubmittingAnswer ? "opacity-50 pointer-events-none" : "cursor-pointer"}`}>
+                            <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadVivaAudioFile} disabled={vivaSubmittingAnswer} className="hidden" />
+                            <Upload className="w-4 h-4" /> Upload Audio
+                          </label>
+                        </>
                       ) : (
                         <button
                           onClick={handleStopVivaRecording}
@@ -3565,6 +4282,17 @@ export default function Home() {
                 {cameraErrorMsg}
               </div>
             )}
+            {streamError && !jamError && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-800 text-xs px-4 py-3 rounded-xl flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+                {streamError}
+              </div>
+            )}
+            {renderTranscriptionErrorBanner(
+              jamError,
+              failedJamSessionId ? handleRetryJamTranscription : null,
+              jamRetrying
+            )}
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               
@@ -3572,8 +4300,11 @@ export default function Home() {
               <div className="lg:col-span-2 flex flex-col gap-4">
                 <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 aspect-video shadow-sm flex items-center justify-center">
                   <Webcam
-                    key={webcamKey}
+                    key={`jam-${webcamKey}`}
                     audio={true}
+                    muted={true}
+                    playsInline
+                    data-live-preview="true"
                     ref={webcamRef}
                     onUserMedia={handleUserMedia}
                     onUserMediaError={handleUserMediaError}
@@ -3710,8 +4441,12 @@ export default function Home() {
                       {topicLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Generate Topic & Start Prep"}
                     </button>
                     {!isCameraAvailable && (
-                      <span className="text-[9px] text-red-500 text-center font-bold">Please allow camera and mic permissions to start.</span>
+                      <span className="text-[9px] text-red-500 text-center font-bold">Please allow camera and mic permissions to start live recording.</span>
                     )}
+                    <label className="w-full bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200 text-xs py-2.5 rounded-xl font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                      <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadJamAudioFile} className="hidden" />
+                      <Upload className="w-3.5 h-3.5" /> Or Upload Audio / Video File
+                    </label>
                   </div>
                 )}
 
@@ -3776,6 +4511,10 @@ export default function Home() {
                         >
                           <Clock className="w-4 h-4 text-slate-500" /> Start Preparation Timer
                         </button>
+                        <label className="w-full bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200 text-xs py-2.5 rounded-xl font-bold cursor-pointer flex items-center justify-center gap-2 transition-all">
+                          <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadJamAudioFile} className="hidden" />
+                          <Upload className="w-3.5 h-3.5" /> Upload Audio / Video File
+                        </label>
                       </div>
                     )}
 
@@ -4010,8 +4749,11 @@ export default function Home() {
               <div className="bg-white border border-slate-200 p-6 rounded-2xl flex flex-col gap-4 shadow-sm">
                 <div className="hidden">
                   <Webcam
-                    key={webcamKey}
+                    key={`debate-setup-${webcamKey}`}
                     audio={true}
+                    muted={true}
+                    playsInline
+                    data-live-preview="true"
                     ref={webcamRef}
                     onUserMedia={handleUserMedia}
                     onUserMediaError={handleUserMediaError}
@@ -4081,8 +4823,11 @@ export default function Home() {
                     {/* User webcam stream box */}
                     <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 aspect-video shadow-sm flex items-center justify-center">
                       <Webcam
-                        key={webcamKey}
+                        key={`debate-active-${webcamKey}`}
                         audio={true}
+                        muted={true}
+                        playsInline
+                        data-live-preview="true"
                         ref={webcamRef}
                         onUserMedia={handleUserMedia}
                         onUserMediaError={handleUserMediaError}
@@ -4141,16 +4886,24 @@ export default function Home() {
                       "{debateOpponentArg}"
                     </p>
                   </div>
+
+                  {debateUserArg && (
+                    <div className="bg-white border border-slate-200 p-6 rounded-2xl flex flex-col gap-3 shadow-sm">
+                      <span className="text-[10px] text-indigo-600 font-extrabold uppercase">Your Transcribed Argument (Groq Whisper)</span>
+                      <p className="text-xs text-slate-700 bg-indigo-50/40 border border-indigo-100 p-4 rounded-xl leading-relaxed font-medium">
+                        &ldquo;{debateUserArg}&rdquo;
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 {/* Right Column: Scorecard & debate controls */}
                 <div className="bg-white p-6 rounded-2xl border border-slate-200 flex flex-col gap-6 shadow-sm">
                   
-                  {debateError && (
-                    <div className="bg-red-50 border border-red-200 text-red-700 text-xs px-4 py-3 rounded-xl flex items-center gap-2">
-                      <AlertTriangle className="h-4 w-4 text-red-500 shrink-0" />
-                      <div>{debateError}</div>
-                    </div>
+                  {renderTranscriptionErrorBanner(
+                    debateError,
+                    (failedDebateSessionId || debateSessionId) ? handleRetryDebateTranscription : null,
+                    debateRetrying
                   )}
                   
                   {debateScorecard && (
@@ -4306,7 +5059,7 @@ export default function Home() {
                           </button>
 
                           <a
-                            href={`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api/interviews/${debateSessionId}/video?token=${localStorage.getItem("access_token")}`}
+                            href={`${BACKEND_ROOT}/api/interviews/${debateSessionId}/video?token=${localStorage.getItem("access_token")}`}
                             download={`debate_${debateSessionId}.webm`}
                             target="_blank"
                             rel="noopener noreferrer"
@@ -4336,6 +5089,11 @@ export default function Home() {
                       >
                         {debateLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <>Speak counter-argument <Mic className="w-4 h-4" /></>}
                       </button>
+
+                      <label className="w-full bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200 font-bold text-xs py-2.5 rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                        <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadDebateAudioFile} disabled={debateLoading} className="hidden" />
+                        <Upload className="w-3.5 h-3.5" /> Upload Audio / Video Counter-Argument
+                      </label>
                       
                       <button 
                         onClick={() => handleNavigation("debate")} 
@@ -4442,6 +5200,7 @@ export default function Home() {
                           autoPlay
                           playsInline
                           muted
+                          data-live-preview="true"
                           className="absolute inset-0 w-full h-full object-cover z-10"
                         />
                       )}
@@ -4464,10 +5223,10 @@ export default function Home() {
                     </div>
                   )}
                   <canvas ref={interviewCanvasRef} height={64} className="w-full bg-slate-900 border border-slate-700 rounded-xl" />
-                  {interviewErrorMsg && (
-                    <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-semibold p-4 rounded-xl flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" /> {interviewErrorMsg}
-                    </div>
+                  {renderTranscriptionErrorBanner(
+                    interviewErrorMsg || null,
+                    (failedInterviewSessionId || (interviewErrorMsg && interviewSessionId)) ? handleRetryInterviewTranscription : null,
+                    interviewRetrying
                   )}
                   {!isInterviewRecording && !interviewRecordedBlob && (
                     <div className="flex flex-col gap-2">
@@ -4518,10 +5277,16 @@ export default function Home() {
                   <div className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col gap-3 shadow-sm">
                     <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest">Recording Controls</span>
                     {!isInterviewRecording && !interviewRecordedBlob && (
-                      <button onClick={handleStartInterviewRecording}
-                        className="bg-red-600 hover:bg-red-700 text-white text-xs py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm">
-                        <Mic className="w-4 h-4" /> Start Recording Answer
-                      </button>
+                      <>
+                        <button onClick={handleStartInterviewRecording}
+                          className="bg-red-600 hover:bg-red-700 text-white text-xs py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm">
+                          <Mic className="w-4 h-4" /> Start Recording Answer
+                        </button>
+                        <label className="bg-white hover:bg-slate-50 text-indigo-700 border border-indigo-200 text-xs py-2.5 rounded-xl font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors">
+                          <input type="file" accept={SUPPORTED_MEDIA_ACCEPT} onChange={handleUploadInterviewAudioFile} disabled={isInterviewAnalyzing} className="hidden" />
+                          <Upload className="w-3.5 h-3.5" /> Upload Audio / Video Answer
+                        </label>
+                      </>
                     )}
                     {isInterviewRecording && !isInterviewPaused && (
                       <button onClick={handlePauseInterviewRecording}
@@ -4546,7 +5311,7 @@ export default function Home() {
                         <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold p-3 rounded-xl text-center">
                           ✓ Captured ({(interviewRecordedBlob.size / 1024 / 1024).toFixed(1)} MB)
                         </div>
-                        <button onClick={handleAnalyzeInterviewRecording} disabled={isInterviewAnalyzing}
+                        <button onClick={() => handleAnalyzeInterviewRecording()} disabled={isInterviewAnalyzing}
                           className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400 text-white text-xs py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-md">
                           {isInterviewAnalyzing ? <><Loader2 className="w-4 h-4 animate-spin" /> Analyzing...</> : <><Sparkles className="w-4 h-4" /> Analyze Recording</>}
                         </button>
@@ -5272,9 +6037,22 @@ export default function Home() {
                             <p className="text-sm text-slate-800 font-medium leading-7 whitespace-pre-wrap">{fallbackTranscript}</p>
                           </div>
                         ) : (
-                          <p className="text-xs text-slate-400 italic bg-white/60 border border-slate-100 p-4 rounded-xl">
-                            Transcript is still processing or unavailable. Try refreshing the page.
-                          </p>
+                          <div className="flex flex-col items-center gap-3 bg-white/60 border border-slate-100 p-4 rounded-xl text-center">
+                            <p className="text-xs text-slate-500 font-medium">
+                              Transcript is still processing or unavailable for this recording.
+                            </p>
+                            {activeSession.video_url && (
+                              <button
+                                type="button"
+                                onClick={handleRetryResultSessionTranscription}
+                                disabled={retryingResultSessionId === activeSession.id}
+                                className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 text-white text-xs font-bold px-3.5 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+                              >
+                                {retryingResultSessionId === activeSession.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                                Retry Transcription
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -5930,10 +6708,12 @@ export default function Home() {
                             If this session was recently completed, try refreshing the page.
                           </p>
                           <button
-                            onClick={() => window.location.reload()}
-                            className="mt-1 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl cursor-pointer transition-colors"
+                            onClick={handleRetryResultSessionTranscription}
+                            disabled={retryingResultSessionId === activeSession.id}
+                            className="mt-1 bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 text-white text-xs font-bold px-4 py-2 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
                           >
-                            🔄 Retry / Refresh
+                            {retryingResultSessionId === activeSession.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                            Retry Transcription
                           </button>
                         </div>
                       )}

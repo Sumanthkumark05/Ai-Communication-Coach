@@ -8,9 +8,12 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    # GEMINI_API_KEY removed — Gemini is not used. Groq Whisper is the exclusive STT engine.
+    GROQ_WHISPER_MODEL: str = "whisper-large-v3"
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.5-flash"
     TOPIC_GENERATOR_MODEL: str = ""
     UPLOAD_DIR: str = "uploads"
+    CORS_ORIGINS: str = ""
     OPENAI_API_KEY: str = ""
     OPENAI_KEY: str = ""
     PINECONE_API_KEY: str = ""

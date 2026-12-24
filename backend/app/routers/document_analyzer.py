@@ -13,7 +13,7 @@ from app.auth import get_current_user
 from app.config import settings
 from app.services.document_service import DocumentService
 from app.services.ai_analyzer import analyze_video_speech
-from app.services.audio_processor import process_audio
+from app.services.audio_processor import process_audio, validate_media_upload, format_user_error
 from app.routers.jam import SESSION_ERRORS
 
 logger = logging.getLogger("jam_analyzer")
@@ -210,6 +210,245 @@ def create_document_session(
             }
         )
 
+def spawn_doc_session_analysis_job(session_id: str, video_path: str, topic_title: str, user_id: str) -> None:
+    """
+    Launches background Groq Whisper transcription, visual tracking, and
+    document comparison for a DocumentSession (used by upload & retry).
+    """
+    import threading
+
+    def run_doc_session_analysis_background():
+        import time
+        import traceback
+        from app.database import SessionLocal
+        from app.models import (
+            DocumentSession, DocumentReport, KnowledgeGap,
+            DocumentTranscript, DocumentVoiceMetrics, DocumentFaceMetrics,
+            CommunicationDNA, DocumentRecording
+        )
+        bg_db = SessionLocal()
+        try:
+            bg_session = bg_db.query(DocumentSession).filter(DocumentSession.id == session_id).first()
+            if not bg_session:
+                return
+
+            pipeline_start = time.time()
+            logger.info(f"[BG Doc Session] Starting analysis pipeline for session {session_id}")
+
+            # Stage 1: Run standard speech analysis (Whisper + MediaPipe + Groq)
+            t1 = time.time()
+            try:
+                analysis_result = analyze_video_speech(
+                    video_path, topic_title, "Document Presentation",
+                    db=bg_db, job_id=session_id, job_model=DocumentSession
+                )
+                logger.info(f"[BG Doc Session] Stage 1 completed in {time.time() - t1:.2f}s")
+            except Exception as e:
+                logger.error(f"A/V speech analysis failed for document session: {e}")
+                traceback.print_exc()
+                clean_error = format_user_error(e)
+                SESSION_ERRORS[session_id] = clean_error
+                bg_session.analysis_status = "failed"
+                bg_session.last_error = clean_error
+                bg_db.commit()
+                return
+
+            raw_transcript = (analysis_result.get("original_transcript") or "").strip()
+            corrected_transcript = (analysis_result.get("corrected_transcript") or raw_transcript).strip()
+            if analysis_result.get("status") == "NO_SPEECH_DETECTED" or not raw_transcript:
+                clean_error = "No speech was transcribed from this recording. Please ensure clear speech and click Retry Transcription."
+                SESSION_ERRORS[session_id] = clean_error
+                bg_session.analysis_status = "failed"
+                bg_session.last_error = clean_error
+                bg_db.commit()
+                return
+
+            bg_session.raw_transcript = raw_transcript
+            bg_session.corrected_transcript = corrected_transcript
+            bg_db.commit()
+
+            # Consolidate standard communication metrics
+            comm_metrics = {
+                "confidence": analysis_result.get("confidence_score", 80),
+                "fluency": analysis_result.get("fluency_score", 80),
+                "eye_contact": analysis_result.get("eye_contact_score", 80),
+                "posture": analysis_result.get("posture_score", 80),
+                "vocabulary": analysis_result.get("vocabulary_score", 80),
+                "speaking_speed": analysis_result.get("speaking_pace_score", 80),
+                "wpm": analysis_result.get("words_per_minute", 130),
+                "leadership": analysis_result.get("communication_score", 80),
+                "persuasion": analysis_result.get("content_quality_score", 80),
+                "engagement": analysis_result.get("engagement_score", 80),
+                "filler_words": analysis_result.get("overall_score", 80)
+            }
+
+            # Stage 2: Run Comparative Speech-to-Document Analysis
+            doc = bg_session.document
+            t2 = time.time()
+            logger.info("[BG Doc Session] Stage 2: Running Comparative Speech-to-Document Analysis...")
+            try:
+                comp_result = doc_service.evaluate_speech_against_document(
+                    doc.extracted_text, topic_title, raw_transcript, comm_metrics
+                )
+                logger.info(f"[BG Doc Session] Stage 2 completed in {time.time() - t2:.2f}s")
+            except Exception as e:
+                logger.error(f"Speech to document comparison failed: {e}")
+                traceback.print_exc()
+                clean_error = format_user_error(e)
+                SESSION_ERRORS[session_id] = clean_error
+                bg_session.analysis_status = "failed"
+                bg_session.last_error = clean_error
+                bg_db.commit()
+                return
+
+            # Stage 3: Idempotent replace of child rows before saving metrics & report
+            t3 = time.time()
+            logger.info("[BG Doc Session] Stage 3: Saving metrics & reports to database...")
+            bg_db.query(DocumentReport).filter(DocumentReport.session_id == session_id).delete()
+            bg_db.query(KnowledgeGap).filter(KnowledgeGap.session_id == session_id).delete()
+            bg_db.query(DocumentTranscript).filter(DocumentTranscript.session_id == session_id).delete()
+            bg_db.query(DocumentVoiceMetrics).filter(DocumentVoiceMetrics.session_id == session_id).delete()
+            bg_db.query(DocumentFaceMetrics).filter(DocumentFaceMetrics.session_id == session_id).delete()
+            bg_db.flush()
+
+            db_report = DocumentReport(
+                session_id=session_id,
+                accuracy_score=comp_result.get("accuracy_score", 75),
+                coverage_score=comp_result.get("coverage_score", 70),
+                understanding_score=comp_result.get("understanding_score", 72),
+                explanation_quality=comp_result.get("explanation_quality", 74),
+                technical_correctness=comp_result.get("technical_correctness", 76),
+                relevance_score=comp_result.get("relevance_score", 80),
+                communication_metrics=comm_metrics,
+                suggested_improvements=comp_result.get("suggested_improvements", []),
+                coach_recommendations=comp_result.get("coach_recommendations", []),
+                follow_up_questions=comp_result.get("follow_up_questions", [])
+            )
+            bg_db.add(db_report)
+
+            for gap in comp_result.get("knowledge_gaps", []):
+                db_gap = KnowledgeGap(
+                    session_id=session_id,
+                    concept=gap.get("concept", "Omitted Concept"),
+                    description=gap.get("description", "")
+                )
+                bg_db.add(db_gap)
+
+            db_transcript = DocumentTranscript(
+                session_id=session_id,
+                raw_transcript=raw_transcript,
+                corrected_transcript=corrected_transcript,
+                confidence_score=analysis_result.get("transcript_confidence", 80),
+                wpm=comm_metrics["wpm"],
+                pauses_detected=analysis_result.get("pauses_detected", []),
+                word_timings=analysis_result.get("word_timings", [])
+            )
+            bg_db.add(db_transcript)
+
+            db_voice = DocumentVoiceMetrics(
+                session_id=session_id,
+                pitch_variation=0.0,
+                energy_variation=0.0,
+                rhythm_score=float(comm_metrics["wpm"]),
+                stability_score=float(analysis_result.get("transcript_confidence", 80)),
+                pause_frequency=0.0,
+                vocal_verdict="Dynamic" if analysis_result.get("overall_score", 80) >= 75 else "Stable",
+                raw_metrics={}
+            )
+            bg_db.add(db_voice)
+
+            db_face = DocumentFaceMetrics(
+                session_id=session_id,
+                eye_contact_percentage=float(comm_metrics["eye_contact"]),
+                gaze_direction_distribution={},
+                head_movement_variance=0.0,
+                head_tilt_average=0.0,
+                smile_frequency=float(analysis_result.get("emotion_stability_score", 80)),
+                attention_score=float(comm_metrics["eye_contact"]),
+                engagement_score=float(comm_metrics["engagement"]),
+                posture_stability=float(comm_metrics["posture"]),
+                attention_heatmap=[]
+            )
+            bg_db.add(db_face)
+
+            dna = bg_db.query(CommunicationDNA).filter(
+                CommunicationDNA.user_id == user_id,
+                CommunicationDNA.session_id == session_id
+            ).first()
+
+            if not dna:
+                dna = CommunicationDNA(
+                    user_id=user_id,
+                    session_id=session_id,
+                    confidence=comm_metrics["confidence"],
+                    fluency=comm_metrics["fluency"],
+                    vocabulary=comm_metrics["vocabulary"],
+                    storytelling=comm_metrics["persuasion"],
+                    leadership=comm_metrics["leadership"],
+                    persuasion=comm_metrics["persuasion"],
+                    emotional_intelligence=80,
+                    clarity=analysis_result.get("clarity_score", 8) * 10,
+                    energy_level=80,
+                    speaking_speed=comm_metrics["speaking_speed"],
+                    eye_contact=comm_metrics["eye_contact"],
+                    posture=comm_metrics["posture"],
+                    engagement=comm_metrics["engagement"],
+                    filler_words=comm_metrics["filler_words"],
+                    profile_summary="Technical Twin Presenter",
+                    filler_word_frequency=analysis_result.get("filler_words", {})
+                )
+                bg_db.add(dna)
+
+            dna.subject_expertise = comp_result.get("accuracy_score", 75)
+            dna.technical_communication = comp_result.get("technical_correctness", 76)
+            dna.explanation_skill = comp_result.get("explanation_quality", 74)
+            dna.knowledge_retention = comp_result.get("understanding_score", 72)
+            dna.teaching_ability = comp_result.get("coverage_score", 70)
+
+            dna.technical_communication_skill = comp_result.get("technical_correctness", 76)
+            dna.presentation_skill = comm_metrics["fluency"]
+            dna.subject_knowledge = comp_result.get("accuracy_score", 75)
+            dna.explanation_ability = comp_result.get("explanation_quality", 74)
+            dna.communication_confidence = comm_metrics["confidence"]
+
+            # Update recording details
+            recording = bg_db.query(DocumentRecording).filter(DocumentRecording.session_id == session_id).first()
+            if recording:
+                recording.report_id = db_report.id
+                audio_length = analysis_result.get("diagnostics", {}).get("audio_length", 0.0)
+                if audio_length > 0:
+                    recording.recording_duration = float(audio_length)
+
+            bg_session.analysis_status = "completed"
+            bg_session.last_error = ""
+            SESSION_ERRORS.pop(session_id, None)
+            bg_db.commit()
+            logger.info("[STEP 8]\nDatabase save\n- success/failure: success")
+            logger.info(f"[BG Doc Session] Stage 3 completed in {time.time() - t3:.2f}s")
+            logger.info(f"[BG Doc Session] Full pipeline done in {time.time() - pipeline_start:.2f}s for session {session_id}")
+        except Exception as exc:
+            logger.error(f"[BG Doc Session] Analysis pipeline failed for session {session_id}: {exc}", exc_info=True)
+            traceback.print_exc()
+            logger.info("[STEP 8]\nDatabase save\n- success/failure: failure")
+
+            clean_error = format_user_error(exc)
+            SESSION_ERRORS[session_id] = clean_error
+
+            try:
+                bg_session = bg_db.query(DocumentSession).filter(DocumentSession.id == session_id).first()
+                if bg_session:
+                    bg_session.analysis_status = "failed"
+                    bg_session.last_error = clean_error
+                    bg_db.commit()
+            except Exception:
+                pass
+        finally:
+            bg_db.close()
+
+    thread = threading.Thread(target=run_doc_session_analysis_background, daemon=True)
+    thread.start()
+
+
 @router.post("/session/{session_id}/upload", response_model=DocumentSessionOut)
 async def upload_document_session_video(
     session_id: str,
@@ -217,7 +456,6 @@ async def upload_document_session_video(
     current_user: User = Depends(get_current_user),
     db: DBSession = Depends(get_db)
 ):
-    import time
     # [STEP 1] Audio file received
     logger.info(f"[STEP 1]\nAudio file received\n- filename: {file.filename}\n- size: unknown (streaming)\n- content type: {file.content_type}")
     logger.info("Request Received")
@@ -234,20 +472,19 @@ async def upload_document_session_video(
                 detail="Document session not found."
             )
 
+        content = await file.read()
+        file_ext = validate_media_upload(file.filename or "doc_recording.webm", content)
+
         # Organize recordings by user and generate unique filenames
         recordings_dir = os.path.join(settings.UPLOAD_DIR, "recordings", f"user_{current_user.id}")
         os.makedirs(recordings_dir, exist_ok=True)
-        file_ext = os.path.splitext(file.filename)[1] or ".webm"
         video_filename = f"doc_sess_{session_id}{file_ext}"
         video_path = os.path.join(recordings_dir, video_filename)
         logger.info(f"[Document Session Upload] Video upload received. Saving video to: {video_path}...")
         try:
             with open(video_path, "wb") as buffer:
-                content = await file.read()
                 buffer.write(content)
-            # Update Step 1 with actual size
             logger.info(f"[STEP 1] Completed\n- size: {len(content)} bytes")
-            # [STEP 2] Audio saved successfully
             logger.info(f"[STEP 2]\nAudio saved successfully\n- file path: {video_path}")
             logger.info(f"[Document Session Upload] Saved {len(content):,} bytes.")
         except Exception as e:
@@ -259,6 +496,8 @@ async def upload_document_session_video(
 
         session.video_url = f"/uploads/recordings/user_{current_user.id}/{video_filename}"
         session.analysis_status = "processing"
+        session.last_error = ""
+        SESSION_ERRORS.pop(session_id, None)
         db.commit()
         db.refresh(session)
 
@@ -284,255 +523,75 @@ async def upload_document_session_video(
             recording.recording_url = session.video_url
         db.commit()
 
-        # Snapshot parameters for the background thread
-        topic_title = session.topic_title
-        document_id = session.document_id
-        user_id = current_user.id
-
-        import threading
-
-        def run_doc_session_analysis_background():
-            from app.database import SessionLocal
-            from app.models import DocumentSession, DocumentReport, KnowledgeGap, DocumentTranscript, DocumentVoiceMetrics, DocumentFaceMetrics, CommunicationDNA
-            bg_db = SessionLocal()
-            try:
-                bg_session = bg_db.query(DocumentSession).filter(DocumentSession.id == session_id).first()
-                if not bg_session:
-                    return
-
-                pipeline_start = time.time()
-                logger.info(f"[BG Doc Session] Starting analysis pipeline for session {session_id}")
-
-                # Stage 1: Run standard speech analysis (Whisper + MediaPipe + Groq)
-                t1 = time.time()
-                try:
-                    analysis_result = analyze_video_speech(video_path, topic_title, "Document Presentation", db=bg_db, job_id=session_id, job_model=DocumentSession)
-                    logger.info(f"[BG Doc Session] Stage 1 completed in {time.time() - t1:.2f}s")
-                except Exception as e:
-                    logger.error(f"A/V speech analysis failed for document session: {e}")
-                    import traceback
-                    print("FULL TRACEBACK:")
-                    traceback.print_exc()
-                    error_msg = f"Error Type: {type(e).__name__}\nError Message: {str(e)}\nTraceback:\n{traceback.format_exc()}"
-                    SESSION_ERRORS[session_id] = error_msg
-                    
-                    bg_session.analysis_status = "failed"
-                    bg_db.commit()
-                    return
-
-                if analysis_result.get("status") == "NO_SPEECH_DETECTED":
-                    bg_session.analysis_status = "failed"
-                    bg_db.commit()
-                    return
-
-                raw_transcript = analysis_result.get("original_transcript", "")
-                corrected_transcript = analysis_result.get("corrected_transcript", "")
-                bg_session.raw_transcript = raw_transcript
-                bg_session.corrected_transcript = corrected_transcript
-                bg_db.commit()
-
-                # Consolidate standard communication metrics
-                comm_metrics = {
-                    "confidence": analysis_result.get("confidence_score", 80),
-                    "fluency": analysis_result.get("fluency_score", 80),
-                    "eye_contact": analysis_result.get("eye_contact_score", 80),
-                    "posture": analysis_result.get("posture_score", 80),
-                    "vocabulary": analysis_result.get("vocabulary_score", 80),
-                    "speaking_speed": analysis_result.get("speaking_pace_score", 80),
-                    "wpm": analysis_result.get("words_per_minute", 130),
-                    "leadership": analysis_result.get("communication_score", 80),
-                    "persuasion": analysis_result.get("content_quality_score", 80),
-                    "engagement": analysis_result.get("engagement_score", 80),
-                    "filler_words": analysis_result.get("overall_score", 80)
-                }
-
-                # Stage 2: Run Comparative Speech-to-Document Analysis
-                doc = bg_session.document
-                t2 = time.time()
-                logger.info("[BG Doc Session] Stage 2: Running Comparative Speech-to-Document Analysis...")
-                try:
-                    comp_result = doc_service.evaluate_speech_against_document(
-                        doc.extracted_text, topic_title, raw_transcript, comm_metrics
-                    )
-                    logger.info(f"[BG Doc Session] Stage 2 completed in {time.time() - t2:.2f}s")
-                except Exception as e:
-                    logger.error(f"Speech to document comparison failed: {e}")
-                    import traceback
-                    print("FULL TRACEBACK:")
-                    traceback.print_exc()
-                    error_msg = f"Error Type: {type(e).__name__}\nError Message: {str(e)}\nTraceback:\n{traceback.format_exc()}"
-                    SESSION_ERRORS[session_id] = error_msg
-                    
-                    bg_session.analysis_status = "failed"
-                    bg_db.commit()
-                    return
-
-                # Stage 3: Create report & gaps & metrics records
-                t3 = time.time()
-                logger.info("[BG Doc Session] Stage 3: Saving metrics & reports to database...")
-                db_report = DocumentReport(
-                    session_id=session_id,
-                    accuracy_score=comp_result.get("accuracy_score", 75),
-                    coverage_score=comp_result.get("coverage_score", 70),
-                    understanding_score=comp_result.get("understanding_score", 72),
-                    explanation_quality=comp_result.get("explanation_quality", 74),
-                    technical_correctness=comp_result.get("technical_correctness", 76),
-                    relevance_score=comp_result.get("relevance_score", 80),
-                    communication_metrics=comm_metrics,
-                    suggested_improvements=comp_result.get("suggested_improvements", []),
-                    coach_recommendations=comp_result.get("coach_recommendations", []),
-                    follow_up_questions=comp_result.get("follow_up_questions", [])
-                )
-                bg_db.add(db_report)
-
-                for gap in comp_result.get("knowledge_gaps", []):
-                    db_gap = KnowledgeGap(
-                        session_id=session_id,
-                        concept=gap.get("concept", "Omitted Concept"),
-                        description=gap.get("description", "")
-                    )
-                    bg_db.add(db_gap)
-
-                db_transcript = DocumentTranscript(
-                    session_id=session_id,
-                    raw_transcript=raw_transcript,
-                    corrected_transcript=corrected_transcript,
-                    confidence_score=analysis_result.get("transcript_confidence", 80),
-                    wpm=comm_metrics["wpm"],
-                    pauses_detected=[],
-                    word_timings=[]
-                )
-                bg_db.add(db_transcript)
-
-                db_voice = DocumentVoiceMetrics(
-                    session_id=session_id,
-                    pitch_variation=0.0,
-                    energy_variation=0.0,
-                    rhythm_score=float(comm_metrics["wpm"]),
-                    stability_score=float(analysis_result.get("transcript_confidence", 80)),
-                    pause_frequency=0.0,
-                    vocal_verdict="Dynamic" if analysis_result.get("overall_score", 80) >= 75 else "Stable",
-                    raw_metrics={}
-                )
-                bg_db.add(db_voice)
-
-                db_face = DocumentFaceMetrics(
-                    session_id=session_id,
-                    eye_contact_percentage=float(comm_metrics["eye_contact"]),
-                    gaze_direction_distribution={},
-                    head_movement_variance=0.0,
-                    head_tilt_average=0.0,
-                    smile_frequency=float(analysis_result.get("emotion_stability_score", 80)),
-                    attention_score=float(comm_metrics["eye_contact"]),
-                    engagement_score=float(comm_metrics["engagement"]),
-                    posture_stability=float(comm_metrics["posture"]),
-                    attention_heatmap=[]
-                )
-                bg_db.add(db_face)
-
-                dna = bg_db.query(CommunicationDNA).filter(
-                    CommunicationDNA.user_id == user_id,
-                    CommunicationDNA.session_id == session_id
-                ).first()
-
-                if not dna:
-                    dna = CommunicationDNA(
-                        user_id=user_id,
-                        session_id=session_id,
-                        confidence=comm_metrics["confidence"],
-                        fluency=comm_metrics["fluency"],
-                        vocabulary=comm_metrics["vocabulary"],
-                        storytelling=comm_metrics["persuasion"],
-                        leadership=comm_metrics["leadership"],
-                        persuasion=comm_metrics["persuasion"],
-                        emotional_intelligence=80,
-                        clarity=analysis_result.get("clarity_score", 8) * 10,
-                        energy_level=80,
-                        speaking_speed=comm_metrics["speaking_speed"],
-                        eye_contact=comm_metrics["eye_contact"],
-                        posture=comm_metrics["posture"],
-                        engagement=comm_metrics["engagement"],
-                        filler_words=comm_metrics["filler_words"],
-                        profile_summary="Technical Twin Presenter",
-                        filler_word_frequency=analysis_result.get("filler_words", {})
-                    )
-                    bg_db.add(dna)
-
-                dna.subject_expertise = comp_result.get("accuracy_score", 75)
-                dna.technical_communication = comp_result.get("technical_correctness", 76)
-                dna.explanation_skill = comp_result.get("explanation_quality", 74)
-                dna.knowledge_retention = comp_result.get("understanding_score", 72)
-                dna.teaching_ability = comp_result.get("coverage_score", 70)
-
-                dna.technical_communication_skill = comp_result.get("technical_correctness", 76)
-                dna.presentation_skill = comm_metrics["fluency"]
-                dna.subject_knowledge = comp_result.get("accuracy_score", 75)
-                dna.explanation_ability = comp_result.get("explanation_quality", 74)
-                dna.communication_confidence = comm_metrics["confidence"]
-
-                # Update recording details
-                from app.models import DocumentRecording
-                recording = bg_db.query(DocumentRecording).filter(DocumentRecording.session_id == session_id).first()
-                if recording:
-                    recording.report_id = db_report.id
-                    audio_length = analysis_result.get("diagnostics", {}).get("audio_length", 0.0)
-                    if audio_length > 0:
-                        recording.recording_duration = float(audio_length)
-
-                bg_session.analysis_status = "completed"
-                bg_db.commit()
-                # [STEP 8] Database save
-                logger.info("[STEP 8]\nDatabase save\n- success/failure: success")
-                logger.info(f"[BG Doc Session] Stage 3 completed in {time.time() - t3:.2f}s")
-                logger.info(f"[BG Doc Session] Full pipeline done in {time.time() - pipeline_start:.2f}s for session {session_id}")
-            except Exception as exc:
-                logger.error(f"[BG Doc Session] Analysis pipeline failed for session {session_id}: {exc}", exc_info=True)
-                import traceback
-                print("FULL TRACEBACK:")
-                traceback.print_exc()
-                
-                # [STEP 8] Database save
-                logger.info("[STEP 8]\nDatabase save\n- success/failure: failure")
-                
-                error_msg = f"Error Type: {type(exc).__name__}\nError Message: {str(exc)}\nTraceback:\n{traceback.format_exc()}"
-                SESSION_ERRORS[session_id] = error_msg
-                
-                try:
-                    bg_session = bg_db.query(DocumentSession).filter(DocumentSession.id == session_id).first()
-                    if bg_session:
-                        bg_session.analysis_status = "failed"
-                        bg_db.commit()
-                except Exception:
-                    pass
-            finally:
-                bg_db.close()
-
-        # Start the background thread
-        thread = threading.Thread(target=run_doc_session_analysis_background, daemon=True)
-        thread.start()
+        spawn_doc_session_analysis_job(
+            session_id=session_id,
+            video_path=video_path,
+            topic_title=session.topic_title,
+            user_id=current_user.id,
+        )
         logger.info(f"[Document Session Upload] Analysis background job started for session {session_id}. Returning session immediately.")
 
         db.refresh(session)
         logger.info("Response Returned")
-        
-        # [STEP 9] Final API response
         logger.info(f"[STEP 9]\nFinal API response\n- status: {session.analysis_status}\n- session ID: {session.id}")
         return session
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"Error in upload_document_session_video: {e}")
-        import traceback
-        print("FULL TRACEBACK:")
-        traceback.print_exc()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={
-                "error_type": type(e).__name__,
-                "error_message": str(e),
-                "traceback": traceback.format_exc()
-            }
+            detail=format_user_error(e)
         )
+
+
+@router.post("/session/{session_id}/retry-transcription", response_model=DocumentSessionOut)
+def retry_document_session_transcription(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: DBSession = Depends(get_db)
+):
+    """
+    Retries Groq Whisper transcription & comparative analysis for a stored
+    DocumentSession recording without re-recording.
+    """
+    session = db.query(DocumentSession).filter(
+        DocumentSession.id == session_id,
+        DocumentSession.user_id == current_user.id
+    ).first()
+    if not session:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document session not found.")
+
+    from app.models import DocumentRecording
+    video_path = None
+    recording = db.query(DocumentRecording).filter(DocumentRecording.session_id == session_id).first()
+    if recording and recording.recording_path and os.path.exists(recording.recording_path):
+        video_path = recording.recording_path
+    elif session.video_url:
+        rel_path = session.video_url.replace("/uploads/", "", 1)
+        candidate = os.path.join(settings.UPLOAD_DIR, rel_path)
+        if os.path.exists(candidate):
+            video_path = candidate
+
+    if not video_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recording file is missing for this document session. Please record or upload again."
+        )
+
+    session.analysis_status = "processing"
+    session.last_error = ""
+    SESSION_ERRORS.pop(session_id, None)
+    db.commit()
+    db.refresh(session)
+
+    spawn_doc_session_analysis_job(
+        session_id=session_id,
+        video_path=video_path,
+        topic_title=session.topic_title,
+        user_id=current_user.id,
+    )
+    return session
 
 @router.get("/session/{session_id}", response_model=DocumentSessionOut)
 def get_document_session(
@@ -564,7 +623,9 @@ def get_document_session(
         elif session.analysis_status == "failed":
             session_data.status = "failed"
             session_data.progress = 100
-            session_data.message = SESSION_ERRORS.get(session_id, "Analysis failed.")
+            err_msg = session.last_error or SESSION_ERRORS.get(session_id, "Transcription or analysis failed.")
+            session_data.message = err_msg
+            session_data.last_error = err_msg
         else:
             session_data.status = "processing"
             session_data.progress = min(90, int(10 + (elapsed / 45.0) * 80.0))
@@ -685,13 +746,13 @@ async def submit_viva_answer(
                 detail="Viva session not found."
             )
 
-        # Save audio/video file temporarily
-        file_ext = os.path.splitext(file.filename)[1] or ".webm"
+        # Validate and save audio/video file temporarily
+        content = await file.read()
+        file_ext = validate_media_upload(file.filename or "viva_answer.webm", content)
         temp_ans_path = os.path.join(settings.UPLOAD_DIR, f"viva_{viva_id}_q{question_index}{file_ext}")
         logger.info(f"[Viva Upload] Answer upload received. Saving file to: {temp_ans_path}")
         try:
             with open(temp_ans_path, "wb") as buffer:
-                content = await file.read()
                 buffer.write(content)
             logger.info(f"[Viva Upload] Saved viva answer file {temp_ans_path} with size: {len(content)} bytes")
         except Exception as e:
@@ -710,16 +771,9 @@ async def submit_viva_answer(
             logger.error(f"Speech enunciation failed: {e}")
             if os.path.exists(temp_ans_path):
                 os.remove(temp_ans_path)
-            import traceback
-            print("FULL TRACEBACK:")
-            traceback.print_exc()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "error_type": type(e).__name__,
-                    "error_message": str(e),
-                    "traceback": traceback.format_exc()
-                }
+                detail=format_user_error(e)
             )
 
         answer_transcript = speech_results.get("raw_transcript", "") or speech_results.get("transcript", "")
@@ -728,7 +782,7 @@ async def submit_viva_answer(
                 os.remove(temp_ans_path)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No speech detected in your answer."
+                detail="No speech detected in your answer. Please speak clearly and retry."
             )
         logger.info("Transcript Generated")
         logger.info("Metrics Generated")
@@ -960,6 +1014,7 @@ def stream_document_recording(
         "Accept-Ranges": "bytes",
         "Content-Length": str(chunk_size),
         "Content-Type": mime_type,
+        "Cache-Control": "private, no-store",
     }
     
     return StreamingResponse(

@@ -37,16 +37,17 @@ try:
     from sqlalchemy import inspect, text
     inspector = inspect(engine)
     columns = [c['name'] for c in inspector.get_columns('sessions')]
+    bool_default = "FALSE" if engine.dialect.name == "postgresql" else "0"
     with engine.begin() as conn:
         if 'instant_start' not in columns:
             logger.info("Database migration: adding instant_start to sessions table")
-            conn.execute(text("ALTER TABLE sessions ADD COLUMN instant_start BOOLEAN DEFAULT 0"))
+            conn.execute(text(f"ALTER TABLE sessions ADD COLUMN instant_start BOOLEAN DEFAULT {bool_default}"))
         if 'preparation_mode' not in columns:
             logger.info("Database migration: adding preparation_mode to sessions table")
-            conn.execute(text("ALTER TABLE sessions ADD COLUMN preparation_mode BOOLEAN DEFAULT 0"))
+            conn.execute(text(f"ALTER TABLE sessions ADD COLUMN preparation_mode BOOLEAN DEFAULT {bool_default}"))
         if 'skip_preparation' not in columns:
             logger.info("Database migration: adding skip_preparation to sessions table")
-            conn.execute(text("ALTER TABLE sessions ADD COLUMN skip_preparation BOOLEAN DEFAULT 0"))
+            conn.execute(text(f"ALTER TABLE sessions ADD COLUMN skip_preparation BOOLEAN DEFAULT {bool_default}"))
         if 'final_score' not in columns:
             logger.info("Database migration: adding final_score to sessions table")
             conn.execute(text("ALTER TABLE sessions ADD COLUMN final_score INTEGER DEFAULT 0"))
@@ -123,16 +124,25 @@ app = FastAPI(
 )
 
 # Configure CORS for Frontend communication
-# Supports localhost, custom domains from ALLOWED_ORIGINS, and *.vercel.app preview/production domains
+# Supports localhost, ALLOWED_ORIGINS/CORS_ORIGINS env vars, and *.vercel.app domains
 default_origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "http://localhost:3001",
     "http://127.0.0.1:3001",
+    "https://ai-communication-coach-kappa.vercel.app",
 ]
+raw_env_origins = ",".join(
+    part for part in (
+        getattr(settings, "ALLOWED_ORIGINS", "") or "",
+        getattr(settings, "CORS_ORIGINS", "") or "",
+    ) if part
+)
 env_origins = [
-    o.strip() for o in settings.ALLOWED_ORIGINS.split(",") if o.strip()
-] if getattr(settings, "ALLOWED_ORIGINS", "") else []
+    o.strip().rstrip("/")
+    for o in raw_env_origins.split(",")
+    if o.strip() and "*" not in o
+]
 allowed_origins = list(dict.fromkeys(default_origins + env_origins))
 
 app.add_middleware(
@@ -349,7 +359,7 @@ def debug_system():
     except ImportError as e:
         modules["numpy"] = f"MISSING: {e}"
 
-    # FFmpeg binary
+    # FFmpeg binary or PyAV audio fallback
     ffmpeg_path = shutil.which("ffmpeg")
     if ffmpeg_path:
         try:
@@ -361,11 +371,17 @@ def debug_system():
         except Exception as exc:
             modules["ffmpeg"] = f"found at {ffmpeg_path} but version check failed: {exc}"
     else:
-        modules["ffmpeg"] = "MISSING — not found in PATH"
+        try:
+            import av  # noqa: F401
+            modules["ffmpeg"] = f"fallback (PyAV {av.__version__} audio decoding available)"
+        except ImportError:
+            modules["ffmpeg"] = "MISSING — not found in PATH"
 
     all_ok = all("MISSING" not in v for v in modules.values())
+    from app.database import engine as db_engine
     return {
         "status": "ok" if all_ok else "degraded",
+        "database_backend": db_engine.dialect.name,
         "modules": modules
     }
 

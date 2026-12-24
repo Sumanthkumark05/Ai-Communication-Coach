@@ -1,8 +1,12 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL
-  ? `${process.env.NEXT_PUBLIC_API_URL}/api`
-  : "http://localhost:8000/api";
+export const BACKEND_ROOT = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
-const BACKEND_ROOT = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const API_BASE = `${BACKEND_ROOT}/api`;
+
+export function getWebSocketUrl(path: string): string {
+  const wsBase = BACKEND_ROOT.replace(/^http/i, "ws");
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return `${wsBase}${normalizedPath}`;
+}
 
 console.log(`[API] Base URL configured as: ${API_BASE}`);
 
@@ -132,9 +136,10 @@ async function fetchRaw(endpoint: string, options: RequestInit & { timeout?: num
     const networkMsg = err.message || "Unknown network error";
     console.error(`[API] ✗ NETWORK ERROR — ${method} ${fullUrl}\n  └─ ${networkMsg}`);
     if (networkMsg.includes("Failed to fetch") || networkMsg.includes("NetworkError")) {
+      const originHint = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
       throw new Error(
         `Cannot reach backend at ${BACKEND_ROOT}. ` +
-        `Verify the backend is running (uvicorn main:app --port 8000) and CORS allows http://localhost:3000.`
+        `Verify the backend is running and CORS allows ${originHint} (set NEXT_PUBLIC_API_URL for deployed builds).`
       );
     }
     throw new Error(`Network error: ${networkMsg}`);
@@ -156,10 +161,17 @@ async function fetchRaw(endpoint: string, options: RequestInit & { timeout?: num
     } catch (_) {
       rawBody = "<could not read response body>";
     }
-    console.error(
-      `[API] ✗ HTTP ${res.status} — ${method} ${fullUrl}\n` +
-      `  └─ Response body: ${rawBody.slice(0, 500)}`
-    );
+    if (res.status >= 400 && res.status < 500) {
+      console.warn(
+        `[API] HTTP ${res.status} — ${method} ${fullUrl}\n` +
+        `  └─ Response body: ${rawBody.slice(0, 500)}`
+      );
+    } else {
+      console.error(
+        `[API] ✗ HTTP ${res.status} — ${method} ${fullUrl}\n` +
+        `  └─ Response body: ${rawBody.slice(0, 500)}`
+      );
+    }
     let errorMessage = `HTTP ${res.status} error`;
     try {
       const errorData = JSON.parse(rawBody);
@@ -173,14 +185,16 @@ async function fetchRaw(endpoint: string, options: RequestInit & { timeout?: num
           })
           .join(", ");
       } else if (errorData.detail && typeof errorData.detail === "object") {
-        errorMessage = JSON.stringify(errorData.detail);
+        errorMessage = errorData.detail.error_message || JSON.stringify(errorData.detail);
       } else if (errorData.message) {
         errorMessage = errorData.message;
       }
     } catch (_) {
       errorMessage = rawBody.slice(0, 300) || `HTTP ${res.status}`;
     }
-    throw new Error(errorMessage);
+    const err = new Error(errorMessage) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
 
   return res.json();
@@ -220,11 +234,8 @@ async function fetchAPI(endpoint: string, options: RequestInit & { timeout?: num
         }
 
         // Do not retry on client errors (4xx) except for timeout/rate limit issues (408, 429)
-        const isClientError = err.message &&
-          !err.message.startsWith("Cannot reach") &&
-          !err.message.includes("500") && !err.message.includes("502") &&
-          !err.message.includes("503") && !err.message.includes("504") &&
-          !err.message.includes("408") && !err.message.includes("429");
+        const errStatus = Number((err as { status?: number })?.status || 0);
+        const isClientError = errStatus >= 400 && errStatus < 500 && errStatus !== 408 && errStatus !== 429;
 
         if (isClientError) {
           throw err;
@@ -427,8 +438,8 @@ export const api = {
           session.analysis_status = "completed";
           return session;
         }
-        console.error(`[POLLING_RESPONSE] Analysis failed: ${session.message}`);
-        throw new Error(session.message || "Analysis failed on the server. Please re-record and try again.");
+        console.warn(`[POLLING_RESPONSE] Analysis failed: ${session.last_error || session.message}`);
+        throw new Error(session.last_error || session.message || "Transcription or analysis failed on the server. Please retry.");
       }
       await new Promise(r => setTimeout(r, intervalMs));
     }
@@ -469,9 +480,25 @@ export const api = {
       const status: string = session.analysis_status ?? "processing";
       onProgress?.(status, elapsed);
       if (status === "completed") return session;
-      if (status === "failed") throw new Error("Analysis failed on the server. Please re-record and try again.");
+      if (status === "failed") {
+        throw new Error(session.last_error || session.message || "Transcription or analysis failed on the server. Please retry.");
+      }
       await new Promise(r => setTimeout(r, intervalMs));
     }
+  },
+
+  async retrySessionTranscription(sessionId: string) {
+    return fetchAPI(`/jam/session/${sessionId}/retry-transcription`, {
+      method: "POST",
+      timeout: 30000,
+    });
+  },
+
+  async retryDocSessionTranscription(sessionId: string) {
+    return fetchAPI(`/document/session/${sessionId}/retry-transcription`, {
+      method: "POST",
+      timeout: 30000,
+    });
   },
 
   async getSession(sessionId: string) {

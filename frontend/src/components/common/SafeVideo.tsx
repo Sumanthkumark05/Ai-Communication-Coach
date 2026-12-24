@@ -1,19 +1,19 @@
 /**
  * SafeVideo — Drop-in replacement for <video> that permanently prevents
- * the React "empty src" warning.
- *
- * Guarantees:
- *  - Never renders when src is missing / empty / whitespace-only
- *  - Shows a loading state while `isLoading` prop is true
- *  - Shows an error state when `videoError` prop is set or when video fails
- *  - Logs "Invalid media source" in development mode (never crashes production)
- *  - Fully TypeScript-strict
+ * the React "empty src" warning, enforces single-active-player playback,
+ * and cleans up playback on unmount or source changes.
  */
 
 "use client";
 
-import React, { useState, forwardRef, VideoHTMLAttributes } from "react";
+import React, { useState, useRef, useEffect, useCallback, forwardRef, VideoHTMLAttributes } from "react";
 import { safeSrc } from "../../utils/safeSrc";
+import {
+  registerPlaybackElement,
+  unregisterPlaybackElement,
+  pauseOtherMediaElements,
+  stopElementPlayback,
+} from "../../utils/mediaController";
 import { AlertCircle, Loader2, Video } from "lucide-react";
 
 // Omit native `src` from VideoHTMLAttributes to redefine it as accepting null
@@ -52,13 +52,54 @@ const SafeVideo = forwardRef<HTMLVideoElement, SafeVideoProps>(
       containerClassName,
       className,
       onError,
+      onPlay,
       _debugName = "SafeVideo",
       ...rest
     },
     ref
   ) => {
-    const [internalError, setInternalError] = useState<string | null>(null);
+    const [internalErrorState, setInternalErrorState] = useState<{ src?: string; message: string } | null>(null);
+    const localRef = useRef<HTMLVideoElement | null>(null);
     const safeSrcValue = safeSrc(src);
+    const internalError =
+      internalErrorState && internalErrorState.src === safeSrcValue
+        ? internalErrorState.message
+        : null;
+
+    const setMergedRef = useCallback(
+      (node: HTMLVideoElement | null) => {
+        if (localRef.current && localRef.current !== node) {
+          unregisterPlaybackElement(localRef.current);
+        }
+        localRef.current = node;
+        if (node) {
+          registerPlaybackElement(node);
+        }
+        if (typeof ref === "function") {
+          ref(node);
+        } else if (ref) {
+          (ref as React.MutableRefObject<HTMLVideoElement | null>).current = node;
+        }
+      },
+      [ref]
+    );
+
+    useEffect(() => {
+      const el = localRef.current;
+      if (el) {
+        stopElementPlayback(el);
+      }
+    }, [safeSrcValue]);
+
+    useEffect(() => {
+      return () => {
+        const el = localRef.current;
+        if (el) {
+          stopElementPlayback(el, { clearSource: true });
+          unregisterPlaybackElement(el);
+        }
+      };
+    }, []);
 
     // Dev-mode runtime protection
     if (process.env.NODE_ENV === "development" && src !== undefined && src !== null && !safeSrcValue) {
@@ -74,8 +115,13 @@ const SafeVideo = forwardRef<HTMLVideoElement, SafeVideoProps>(
     const displayError = videoError || error || internalError;
 
     const handleError = (e: React.SyntheticEvent<HTMLVideoElement>) => {
-      setInternalError("Video unavailable");
+      setInternalErrorState({ src: safeSrcValue, message: "Video unavailable" });
       if (onError) onError(e);
+    };
+
+    const handlePlay = (e: React.SyntheticEvent<HTMLVideoElement>) => {
+      pauseOtherMediaElements(e.currentTarget);
+      if (onPlay) onPlay(e);
     };
 
     // Loading state
@@ -103,13 +149,14 @@ const SafeVideo = forwardRef<HTMLVideoElement, SafeVideoProps>(
       return <>{fallback ?? <DefaultFallback />}</>;
     }
 
-    // Valid src — render the video
+    // Valid src — render the video (explicit Play controls only; no forced autoPlay)
     return (
       <video
-        ref={ref}
+        ref={setMergedRef}
         src={safeSrcValue}
         className={className}
         onError={handleError}
+        onPlay={handlePlay}
         {...rest}
       />
     );

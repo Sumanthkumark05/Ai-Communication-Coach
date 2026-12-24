@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import logging
 import re
@@ -8,18 +9,95 @@ import scipy.io.wavfile as wavfile
 import numpy as np
 import noisereduce as nr
 import webrtcvad
+from fastapi import HTTPException, status
 from app.config import settings
 
 logger = logging.getLogger("jam_analyzer")
 
+SUPPORTED_MEDIA_EXTENSIONS = {
+    ".webm", ".wav", ".mp3", ".m4a", ".ogg", ".oga", ".opus",
+    ".mp4", ".mov", ".mkv", ".flac", ".aac"
+}
+MAX_MEDIA_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+
+
 class AudioExtractionError(Exception):
     pass
+
+
+class MissingAudioFileError(AudioExtractionError):
+    pass
+
+
+class EmptyAudioError(AudioExtractionError):
+    pass
+
+
+class UnsupportedAudioFormatError(AudioExtractionError):
+    pass
+
 
 class GroqAPIError(Exception):
     pass
 
+
 class TranscriptGenerationError(Exception):
     pass
+
+
+def validate_media_upload(filename: str, content: bytes) -> str:
+    """
+    Validates an uploaded audio/video recording before saving to disk.
+    Returns normalized lowercase extension (e.g., '.webm', '.wav').
+    """
+    ext = os.path.splitext((filename or "recording.webm").lower())[1] or ".webm"
+    if ext not in SUPPORTED_MEDIA_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Unsupported audio/video format '{ext}'. "
+                "Supported formats: webm, wav, mp3, m4a, ogg, mp4, flac, aac."
+            ),
+        )
+    if not content or len(content) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded audio file is empty (0 bytes). Please record or select a valid audio file.",
+        )
+    if len(content) > MAX_MEDIA_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded audio/video file exceeds the 50 MB maximum size limit.",
+        )
+    return ext
+
+
+def format_user_error(exc: Exception) -> str:
+    """
+    Converts backend exceptions into clean, actionable user-facing messages
+    without leaking raw stack traces into UI banners.
+    """
+    msg = str(exc).strip()
+    lower = msg.lower()
+    if "401" in lower or "invalid_api_key" in lower or "authentication" in lower or "api key" in lower:
+        return "Groq API authentication failed: Check that GROQ_API_KEY in backend/.env is valid."
+    if "429" in lower or "rate limit" in lower or "quota" in lower:
+        return "Transcription rate limit reached. Please wait a moment and click Retry Transcription."
+    if "timed out" in lower or "timeout" in lower:
+        return "Transcription request timed out. Please click Retry Transcription."
+    if "network" in lower or "connection" in lower:
+        return "Network error connecting to Groq Whisper. Check connectivity and click Retry Transcription."
+    if "empty" in lower and ("0 bytes" in lower or "no samples" in lower):
+        return "Uploaded audio file is empty. Please record or upload a valid recording."
+    if "unsupported" in lower or "format" in lower:
+        return msg
+    if "corrupted" in lower or "no audio track" in lower or "no audio stream" in lower:
+        return "Audio file appears corrupted or contains no audio track."
+    if "no clear speech" in lower or "no speech detected" in lower or "silent" in lower:
+        return "No clear speech detected in the recording. Please speak closer to the mic and try again."
+    if msg:
+        return msg[:300]
+    return "Transcription service failed. Please retry transcription."
 
 # Mock get_whisper_model to maintain compatibility with main.py startup events
 def get_whisper_model():
@@ -104,25 +182,107 @@ def compute_snr_db(data: np.ndarray) -> float:
     except Exception:
         return 99.0  # assume clean on error
 
+def _extract_audio_with_pyav(video_path: str, audio_path: str) -> None:
+    """
+    Decodes any audio/video container using PyAV (built-in FFmpeg libraries) and
+    resamples to 16 kHz mono 16-bit PCM WAV. Used when the `ffmpeg` CLI binary
+    is unavailable or fails.
+    """
+    import av
+
+    container = None
+    try:
+        container = av.open(video_path)
+    except Exception as e:
+        raise AudioExtractionError(
+            "Uploaded audio/video file is corrupted or unreadable."
+        ) from e
+
+    try:
+        audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+        if audio_stream is None:
+            raise AudioExtractionError("Uploaded file contains no audio track.")
+
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        pcm_chunks: List[np.ndarray] = []
+
+        for frame in container.decode(audio_stream):
+            resampled_frames = resampler.resample(frame)
+            if not isinstance(resampled_frames, list):
+                resampled_frames = [resampled_frames] if resampled_frames is not None else []
+            for rf in resampled_frames:
+                arr = rf.to_ndarray().reshape(-1).astype(np.int16)
+                if arr.size > 0:
+                    pcm_chunks.append(arr)
+
+        # Flush resampler tail
+        flushed = resampler.resample(None)
+        if flushed is not None:
+            flushed_list = flushed if isinstance(flushed, list) else [flushed]
+            for rf in flushed_list:
+                arr = rf.to_ndarray().reshape(-1).astype(np.int16)
+                if arr.size > 0:
+                    pcm_chunks.append(arr)
+
+        if not pcm_chunks:
+            raise AudioExtractionError("Extracted audio track contains no samples.")
+
+        pcm_data = np.concatenate(pcm_chunks)
+        if pcm_data.size == 0:
+            raise AudioExtractionError("Extracted audio track contains no samples.")
+
+        # Gentle normalization for very quiet microphone recordings
+        peak = int(np.max(np.abs(pcm_data)))
+        if 0 < peak < 8000:
+            scale = min(10.0, 20000.0 / float(peak))
+            pcm_data = np.clip(pcm_data.astype(np.float64) * scale, -32768, 32767).astype(np.int16)
+
+        wavfile.write(audio_path, 16000, pcm_data)
+    except AudioExtractionError:
+        raise
+    except Exception as e:
+        raise AudioExtractionError(
+            f"Failed to decode audio stream from file: {e}"
+        ) from e
+    finally:
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+
 def extract_audio(video_path: str) -> str:
     """
-    Extracts the audio channel from a video file into a 16kHz mono WAV file using FFmpeg.
+    Extracts the audio channel from a video/audio file into a 16kHz mono WAV file.
+    Uses FFmpeg CLI when present and falls back automatically to PyAV (av) when
+    the FFmpeg binary is not installed.
     Applies noisereduce ONLY when SNR is below 25 dB to avoid distorting clean speech.
     """
     if not os.path.exists(video_path):
-        logger.error(f"[Audio Extraction] Video file does not exist at path: {video_path}")
-        raise AudioExtractionError("Video file does not exist on server.")
-    
-    video_size = os.path.getsize(video_path)
-    logger.info(f"[Audio Extraction] Video file exists. Size: {video_size} bytes.")
-    if video_size == 0:
-        logger.error("[Audio Extraction] Uploaded video file is empty (0 bytes).")
-        raise AudioExtractionError("Uploaded video file is empty.")
+        logger.error(f"[Audio Extraction] Media file does not exist at path: {video_path}")
+        raise MissingAudioFileError("Audio/video file does not exist on server.")
 
-    audio_path = os.path.splitext(video_path)[0] + ".wav"
-    
-    # Overwrite if exists to support new recordings in the same session
-    if os.path.exists(audio_path):
+    ext = os.path.splitext(video_path.lower())[1]
+    if ext and ext not in SUPPORTED_MEDIA_EXTENSIONS:
+        raise UnsupportedAudioFormatError(
+            f"Unsupported audio/video format '{ext}'. Supported formats: webm, wav, mp3, m4a, ogg, mp4, flac, aac."
+        )
+
+    video_size = os.path.getsize(video_path)
+    logger.info(f"[Audio Extraction] Media file exists. Size: {video_size} bytes.")
+    if video_size == 0:
+        logger.error("[Audio Extraction] Uploaded media file is empty (0 bytes).")
+        raise EmptyAudioError("Uploaded audio file is empty (0 bytes).")
+
+    base_no_ext, ext_orig = os.path.splitext(video_path)
+    if ext_orig.lower() == ".wav":
+        audio_path = f"{base_no_ext}_extracted.wav"
+    else:
+        audio_path = f"{base_no_ext}.wav"
+
+    # Overwrite extracted cache if exists (never delete the source recording itself)
+    if os.path.exists(audio_path) and os.path.abspath(audio_path) != os.path.abspath(video_path):
         try:
             os.remove(audio_path)
         except Exception as e:
@@ -130,39 +290,46 @@ def extract_audio(video_path: str) -> str:
 
     logger.info(f"Audio extraction started from {video_path} to {audio_path}...")
     try:
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,
-            "-vn",
-            "-acodec", "pcm_s16le",
-            "-ar", "16000",
-            "-ac", "1",
-            "-filter:a", "dynaudnorm",
-            audio_path
-        ]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if result.returncode != 0:
-            logger.error(f"FFmpeg extraction failed: {result.stderr}")
-            raise Exception(f"FFmpeg error: {result.stderr}")
-            
+        ffmpeg_bin = shutil.which("ffmpeg")
+        extracted_via_cli = False
+        if ffmpeg_bin:
+            cmd = [
+                ffmpeg_bin, "-y",
+                "-i", video_path,
+                "-vn",
+                "-acodec", "pcm_s16le",
+                "-ar", "16000",
+                "-ac", "1",
+                "-filter:a", "dynaudnorm",
+                audio_path
+            ]
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if result.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
+                extracted_via_cli = True
+            else:
+                logger.warning(f"FFmpeg CLI extraction failed (rc={result.returncode}): {result.stderr}. Falling back to PyAV...")
+        else:
+            logger.info("FFmpeg CLI binary not found in PATH — using PyAV audio extractor fallback.")
+
+        if not extracted_via_cli:
+            _extract_audio_with_pyav(video_path, audio_path)
+
         if not os.path.exists(audio_path):
             logger.error(f"[Audio Extraction] Extracted audio file not found at path: {audio_path}")
-            raise AudioExtractionError("FFmpeg failed to create audio file.")
+            raise AudioExtractionError("Failed to create extracted audio WAV file.")
 
         audio_size = os.path.getsize(audio_path)
         logger.info(f"[Audio Extraction] Extracted audio file size: {audio_size} bytes.")
         if audio_size == 0:
             logger.error("[Audio Extraction] Extracted audio file is empty (0 bytes).")
-            raise AudioExtractionError("Extracted audio file is empty.")
+            raise EmptyAudioError("Extracted audio file is empty.")
 
         rate, data = wavfile.read(audio_path)
-        
+
         if data.size == 0:
-            raise ValueError("Extracted audio data is empty (0 samples).")
-            
+            raise EmptyAudioError("Extracted audio data is empty (0 samples).")
+
         # Conditional noise reduction: only apply when SNR is low (< 25 dB).
-        # Applying aggressive noise reduction on already-clean speech degrades Whisper accuracy
-        # by introducing spectral artefacts that the model mistakes for mispronounced words.
         try:
             snr = compute_snr_db(data)
             logger.info(f"Audio SNR estimated at {snr:.1f} dB.")
@@ -175,17 +342,16 @@ def extract_audio(video_path: str) -> str:
                 logger.info("SNR is acceptable — skipping noise reduction to preserve speech quality.")
         except Exception as e:
             logger.warning(f"Noise reduction step failed: {e}. Using original audio.")
-            
+
         logger.info("Audio Extracted")
         logger.info("STEP 4:\nAudio extraction completed")
         logger.info("Audio extraction completed.")
         return audio_path
-    except FileNotFoundError as e:
-        logger.error("ffmpeg executable not found.")
-        raise AudioExtractionError("Audio extraction failed") from e
+    except AudioExtractionError:
+        raise
     except Exception as e:
         logger.error(f"Audio extraction failed: {e}")
-        raise AudioExtractionError("Audio extraction failed") from e
+        raise AudioExtractionError(f"Audio extraction failed: {e}") from e
 
 def clean_word(word: str) -> str:
     """
@@ -480,17 +646,28 @@ def process_audio(video_path: str, db = None, job_id = None, job_model = None) -
             raise AudioExtractionError("Audio file is empty (0 bytes).")
 
         # 3. Transcribe using Groq Whisper (whisper-large-v3) exclusively
-        from app.services.transcription_service import TranscriptionService
+        from app.services.transcription_service import (
+            TranscriptionService,
+            TranscriptionError,
+            EmptyTranscriptError,
+        )
         try:
             logger.info("STEP 5:\nTranscript generation started")
             logger.info("[STEP 5]\nGroq Whisper STT\n- model: whisper-large-v3 | retries: up to 3 | format: verbose_json")
 
             transcription_service = TranscriptionService()
-            raw_transcript = transcription_service.transcribe(audio_path)
+            stt_result = transcription_service.transcribe_full(audio_path)
+            raw_transcript = stt_result.get("text", "")
             logger.info("[GROQ_STT_COMPLETE] Transcription received successfully.")
+        except EmptyTranscriptError as e:
+            logger.warning(f"[STT_EMPTY] {e}")
+            raise TranscriptGenerationError(str(e)) from e
+        except TranscriptionError as e:
+            logger.error(f"[STT_FAILURE] {type(e).__name__}: {e}")
+            raise GroqAPIError(str(e)) from e
         except Exception as e:
             logger.error(f"[STT_FAILURE] Unexpected error during transcription: {type(e).__name__}: {e}")
-            raise RuntimeError(f"Transcription failed: {str(e)}") from e
+            raise GroqAPIError(f"Transcription failed: {str(e)}") from e
 
         logger.info(f"[STEP 6]\nTranscription response\n- response received: success\n- response size: {len(raw_transcript)} characters")
         logger.info(f"[STEP 4]\nTranscription\n- transcript length: {len(raw_transcript)} characters")
@@ -498,7 +675,7 @@ def process_audio(video_path: str, db = None, job_id = None, job_model = None) -
 
         if not raw_transcript.strip():
             logger.warning("[STT_FAILURE] Transcript is empty after successful API call — likely silent audio.")
-            raise TranscriptGenerationError("Transcript generation failed")
+            raise TranscriptGenerationError("No clear speech detected in the recording.")
 
         logger.info(f"[STT_RESPONSE_PARSED] transcript_length={len(raw_transcript)} preview='{raw_transcript[:80].strip()}'")
         logger.info("STEP 6:\nTranscript generated")
@@ -533,10 +710,25 @@ def process_audio(video_path: str, db = None, job_id = None, job_model = None) -
         
         filler_counts = count_filler_words(raw_transcript)
         
-        # Estimate pause metrics based on silence duration from VAD
+        # Extract pauses from Whisper segments if available, otherwise fallback to VAD silence
+        segments_list = stt_result.get("segments") or []
+        pauses_detected = []
+        if segments_list:
+            prev_seg_end = None
+            for seg in segments_list:
+                s_start = seg.get("start")
+                s_end = seg.get("end")
+                if prev_seg_end is not None and s_start is not None and (s_start - prev_seg_end) > 1.5:
+                    pauses_detected.append({"start": round(prev_seg_end, 2), "end": round(s_start, 2), "duration": round(s_start - prev_seg_end, 2)})
+                if s_end is not None:
+                    prev_seg_end = s_end
+
         pause_duration = round(silence_dur, 2)
-        pauses_count = int(silence_dur / 2.0)
-        avg_confidence = 98  # high default confidence for verified transcription
+        pauses_count = len(pauses_detected) if pauses_detected else int(silence_dur / 2.0)
+
+        # Use real confidence from Whisper verbose_json logprobs when present
+        stt_conf = stt_result.get("confidence")
+        avg_confidence = max(0, min(100, int(round(stt_conf * 100)))) if stt_conf is not None else 92
         
         metrics = {
             "raw_transcript": raw_transcript,
@@ -555,8 +747,8 @@ def process_audio(video_path: str, db = None, job_id = None, job_model = None) -
             "average_volume": round(avg_volume, 2),
             "vad_speech_duration": vad_results["speech_duration"],
             "vad_silence_duration": vad_results["silence_duration"],
-            "pauses_detected": [],
-            "word_timings": []
+            "pauses_detected": pauses_detected,
+            "word_timings": segments_list
         }
         
         logger.info("Transcript Generated")
