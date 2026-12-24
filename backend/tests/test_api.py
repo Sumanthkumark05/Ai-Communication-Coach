@@ -51,11 +51,28 @@ def setup_db():
 
 client = TestClient(app)
 
+def test_signup_password_strength_validation():
+    weak_cases = [
+        ("Short1!", "Password must be at least 8 characters long."),
+        ("lowercase1!", "Password must contain at least one uppercase letter."),
+        ("UPPERCASE1!", "Password must contain at least one lowercase letter."),
+        ("NoNumberPass!", "Password must contain at least one numeric digit."),
+        ("NoSpecialChar12", "Password must contain at least one special character (!@#$%^&*...)."),
+    ]
+    for idx, (bad_pw, expected_detail) in enumerate(weak_cases):
+        resp = client.post(
+            "/api/auth/signup",
+            json={"email": f"weak{idx}@example.com", "password": bad_pw, "name": "Weak Test"},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == expected_detail
+
+
 def test_signup_and_login():
     # 1. Test Signup
     signup_data = {
         "email": "testuser@example.com",
-        "password": "testpassword123",
+        "password": "TestPassword@123",
         "name": "Test User"
     }
     response = client.post("/api/auth/signup", json=signup_data)
@@ -73,7 +90,7 @@ def test_signup_and_login():
     # 3. Test Login
     login_data = {
         "email": "testuser@example.com",
-        "password": "testpassword123"
+        "password": "TestPassword@123"
     }
     response = client.post("/api/auth/login", json=login_data)
     assert response.status_code == 200
@@ -96,11 +113,11 @@ def test_topic_generation():
     # 1. Signup and login to get auth headers
     signup_data = {
         "email": "testtopic@example.com",
-        "password": "testpassword123",
+        "password": "TestPassword@123",
         "name": "Topic User"
     }
     client.post("/api/auth/signup", json=signup_data)
-    login_response = client.post("/api/auth/login", json={"email": "testtopic@example.com", "password": "testpassword123"})
+    login_response = client.post("/api/auth/login", json={"email": "testtopic@example.com", "password": "TestPassword@123"})
     token = login_response.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -136,11 +153,11 @@ def test_jam_session_and_analytics():
     # 1. Signup and login
     signup_data = {
         "email": "speaker@example.com",
-        "password": "password123",
+        "password": "Password@123",
         "name": "Speaker"
     }
     client.post("/api/auth/signup", json=signup_data)
-    login_response = client.post("/api/auth/login", json={"email": "speaker@example.com", "password": "password123"})
+    login_response = client.post("/api/auth/login", json={"email": "speaker@example.com", "password": "Password@123"})
     token = login_response.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -177,11 +194,11 @@ def test_debate_flow():
     # 1. Signup and login
     signup_data = {
         "email": "debater@example.com",
-        "password": "password123",
+        "password": "Password@123",
         "name": "Debater"
     }
     client.post("/api/auth/signup", json=signup_data)
-    login_response = client.post("/api/auth/login", json={"email": "debater@example.com", "password": "password123"})
+    login_response = client.post("/api/auth/login", json={"email": "debater@example.com", "password": "Password@123"})
     token = login_response.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -218,11 +235,11 @@ def test_document_recording_endpoints():
     # 1. Signup and login
     signup_data = {
         "email": "docuser@example.com",
-        "password": "password123",
+        "password": "Password@123",
         "name": "Doc User"
     }
     client.post("/api/auth/signup", json=signup_data)
-    login_response = client.post("/api/auth/login", json={"email": "docuser@example.com", "password": "password123"})
+    login_response = client.post("/api/auth/login", json={"email": "docuser@example.com", "password": "Password@123"})
     token = login_response.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 

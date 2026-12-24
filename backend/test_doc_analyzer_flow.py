@@ -13,7 +13,7 @@ def run_test():
     email = f"e2e_test_{int(time.time())}@example.com"
     signup_payload = {
         "email": email,
-        "password": "testpassword123",
+        "password": "TestPassword@123",
         "name": "E2E Test User"
     }
     print(f"\n1. Signing up user: {email}")
@@ -27,7 +27,7 @@ def run_test():
     print("\n2. Logging in...")
     login_payload = {
         "email": email,
-        "password": "testpassword123"
+        "password": "TestPassword@123"
     }
     res = requests.post(f"{BASE_URL}/auth/login", json=login_payload)
     if res.status_code != 200:

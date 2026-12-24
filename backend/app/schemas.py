@@ -5,7 +5,7 @@ from typing import Optional, List, Dict, Any
 # User Auth Schemas
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str = Field(..., min_length=6)
+    password: str = Field(..., min_length=1)
     name: str = Field(..., min_length=1)
 
 class UserLogin(BaseModel):

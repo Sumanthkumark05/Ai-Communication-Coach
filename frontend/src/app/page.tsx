@@ -37,6 +37,8 @@ import Sidebar from "../components/Sidebar";
 import SessionVideoPlayer from "../components/SessionVideoPlayer";
 import BackButton from "../components/BackButton";
 import SafeVideo from "../components/common/SafeVideo";
+import AuthScreen from "../components/AuthScreen";
+import { validatePasswordStrength } from "../components/PasswordStrengthIndicator";
 
 const SUPPORTED_MEDIA_ACCEPT = ".webm,.wav,.mp3,.m4a,.ogg,.oga,.opus,.mp4,.mov,.mkv,.flac,.aac";
 const SUPPORTED_MEDIA_EXTS = new Set([".webm", ".wav", ".mp3", ".m4a", ".ogg", ".oga", ".opus", ".mp4", ".mov", ".mkv", ".flac", ".aac"]);
@@ -124,6 +126,7 @@ export default function Home() {
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
@@ -1097,6 +1100,19 @@ export default function Home() {
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+
+    if (!isLogin) {
+      const pwErr = validatePasswordStrength(password);
+      if (pwErr) {
+        setAuthError(pwErr);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setAuthError("Passwords do not match.");
+        return;
+      }
+    }
+
     setAuthLoading(true);
     try {
       if (isLogin) {
@@ -1105,6 +1121,7 @@ export default function Home() {
         await api.signup(email, name, password);
         await api.login(email, password);
       }
+      setConfirmPassword("");
       await loadUserProfile();
     } catch (err: any) {
       setAuthError(err.message || "Auth failure.");
@@ -2994,77 +3011,25 @@ export default function Home() {
         
         {/* ================================= AUTH VIEW ================================= */}
         {currentScreen === "auth" && (
-          <div className="flex-1 flex items-center justify-center p-6 bg-slate-50">
-            <div className="w-full max-w-md bg-white border border-slate-200 p-8 rounded-2xl shadow-sm">
-              <div className="text-center mb-6">
-                <div className="h-10 w-10 rounded-xl bg-blue-600 flex items-center justify-center mx-auto mb-4">
-                  <Sparkles className="h-6 w-6 text-white" />
-                </div>
-                <h2 className="text-xl font-bold text-slate-900">Welcome to TwinAI</h2>
-                <p className="text-xs text-slate-500 mt-1">AI-powered Human Communication Twin</p>
-              </div>
-
-              {authError && (
-                <div className="mb-4 bg-red-50 border border-red-200 text-red-600 text-xs px-4 py-3 rounded-lg flex items-center gap-2">
-                  <AlertTriangle className="h-4.5 w-4.5" />
-                  {authError}
-                </div>
-              )}
-
-              <form onSubmit={handleAuthSubmit} className="flex flex-col gap-4">
-                {!isLogin && (
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs font-semibold text-slate-600">Full Name</label>
-                    <input 
-                      type="text" 
-                      required 
-                      value={name} 
-                      onChange={(e) => setName(e.target.value)} 
-                      className="glass-input px-4 py-2 rounded-xl text-xs" 
-                      placeholder="John Doe"
-                    />
-                  </div>
-                )}
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-semibold text-slate-600">Email Address</label>
-                  <input 
-                    type="email" 
-                    required 
-                    value={email} 
-                    onChange={(e) => setEmail(e.target.value)} 
-                    className="glass-input px-4 py-2 rounded-xl text-xs" 
-                    placeholder="john@example.com"
-                  />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-semibold text-slate-600">Password</label>
-                  <input 
-                    type="password" 
-                    required 
-                    value={password} 
-                    onChange={(e) => setPassword(e.target.value)} 
-                    className="glass-input px-4 py-2 rounded-xl text-xs" 
-                    placeholder="••••••••"
-                  />
-                </div>
-
-                <button 
-                  type="submit" 
-                  disabled={authLoading}
-                  className="mt-2 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl text-xs transition-all flex items-center justify-center gap-2 cursor-pointer shadow-sm"
-                >
-                  {authLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : (isLogin ? "Sign In" : "Register")}
-                </button>
-              </form>
-
-              <button 
-                onClick={() => setIsLogin(!isLogin)} 
-                className="mt-6 text-center text-xs text-blue-600 hover:underline w-full"
-              >
-                {isLogin ? "Don't have an account? Sign up" : "Already have an account? Log in"}
-              </button>
-            </div>
-          </div>
+          <AuthScreen
+            isLogin={isLogin}
+            onToggleMode={(loginMode) => {
+              setIsLogin(loginMode);
+              setAuthError("");
+              setConfirmPassword("");
+            }}
+            name={name}
+            onNameChange={setName}
+            email={email}
+            onEmailChange={setEmail}
+            password={password}
+            onPasswordChange={setPassword}
+            confirmPassword={confirmPassword}
+            onConfirmPasswordChange={setConfirmPassword}
+            error={authError}
+            loading={authLoading}
+            onSubmit={handleAuthSubmit}
+          />
         )}
 
         {/* ================================= DASHBOARD VIEW ================================= */}
